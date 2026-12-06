@@ -145,6 +145,9 @@ const NUM_ENDPOINTS: usize = 16;
 const NUM_ENDPOINTS: usize = 4;
 const EP_BUF_SIZE: usize = 64;
 
+#[cfg(feature = "embassy-usb")]
+pub mod embassy;
+
 /// Bytes of the BDT that the endpoints use.
 const BDT_BYTES: usize = NUM_ENDPOINTS * 4 * 8;
 /// Packet buffers in the rest of the 512-byte BDT block. The controller needs
@@ -339,6 +342,12 @@ fn bdt_write(idx: usize, desc: u32, addr: u32) {
 #[derive(Clone, Copy)]
 struct EndpointState {
     ep_type: Option<EndpointType>,
+    #[cfg(feature = "embassy-usb")]
+    tx_hardware_odd: bool,
+    #[cfg(feature = "embassy-usb")]
+    rx_hardware_odd: bool,
+    #[cfg(feature = "embassy-usb")]
+    rx_even_data1: bool,
     max_packet_size: u16,
     stalled_in: bool,
     stalled_out: bool,
@@ -369,6 +378,12 @@ impl EndpointState {
             rx_buf: NO_BUF,
             tx_buf: NO_BUF,
             ep_type: None,
+            #[cfg(feature = "embassy-usb")]
+            tx_hardware_odd: false,
+            #[cfg(feature = "embassy-usb")]
+            rx_hardware_odd: false,
+            #[cfg(feature = "embassy-usb")]
+            rx_even_data1: false,
             max_packet_size: 0,
             stalled_in: false,
             stalled_out: false,
@@ -428,6 +443,8 @@ impl Inner {
 /// call them.
 pub struct UsbBus {
     inner: UnsafeCell<Inner>,
+    #[cfg(feature = "embassy-usb")]
+    embassy_mode: bool,
     /// The packet buffers after the BDT tail: [`EP_BUFS`] for `usb_bus()`,
     /// the application's for `with_buffers()`. `'static` and used by this
     /// bus only (the constructors consume `pac::Usb0`).
@@ -457,6 +474,8 @@ impl UsbBus {
     fn new(bufs: *mut UsbBuffer, bufs_len: usize) -> Self {
         Self {
             inner: UnsafeCell::new(Inner::new()),
+            #[cfg(feature = "embassy-usb")]
+            embassy_mode: false,
             bufs,
             bufs_len,
             sof_irq: AtomicBool::new(false),
@@ -581,6 +600,10 @@ impl UsbBus {
     /// Arm an RX buffer descriptor for the given endpoint, expecting `data1`.
     /// Does nothing for an endpoint with no OUT direction allocated.
     fn arm_rx(&self, ep: usize, odd: bool, data1: bool) {
+        self.arm_rx_with_toggle(ep, odd, data1, true);
+    }
+
+    fn arm_rx_with_toggle(&self, ep: usize, odd: bool, data1: bool, verify_toggle: bool) {
         let Some(buf) = self.ep_buf(ep, false, odd) else {
             return;
         };
@@ -590,7 +613,7 @@ impl UsbBus {
             state.max_packet_size,
             data1,
             true, // OWN = USB
-            true, // DTS
+            verify_toggle,
             false,
         );
         bdt_write(idx, desc, buf as u32);
@@ -619,7 +642,12 @@ impl UsbBus {
     /// and after an OUT on EP0 (`BDT_DESC(EP0_SIZE, DATA1)`). A SETUP is
     /// received whatever the bank expects.
     fn rx_bank_data1(&self, ep: usize, odd: bool) -> bool {
-        self.inner().endpoints[ep].ep_type == Some(EndpointType::Control) || odd
+        let state = &self.inner().endpoints[ep];
+        #[cfg(feature = "embassy-usb")]
+        if self.embassy_mode {
+            return state.rx_even_data1 ^ odd;
+        }
+        state.ep_type == Some(EndpointType::Control) || odd
     }
 
     /// Configure endpoint 0 for control transfers after reset.
@@ -817,8 +845,6 @@ impl UsbBusTrait for UsbBus {
 
     fn reset(&self) {
         let usb = usb_regs();
-        let inner = self.inner_mut();
-
         // SAFETY: addr is a 7-bit field; masked to fit.
         // Clear USB address
         usb.addr().write(|w| unsafe { w.addr().bits(0) });
@@ -840,15 +866,15 @@ impl UsbBusTrait for UsbBus {
         usb.ctl().write(|w| w.oddrst().set_bit());
         usb.ctl().write(|w| w.usbensofen()._1());
 
-        // Reset all endpoint state
-        for i in 0..NUM_ENDPOINTS {
-            inner.endpoints[i].tx_data_toggle = false;
-            inner.endpoints[i].tx_odd = false;
-            inner.endpoints[i].rx_ready = false;
-            inner.endpoints[i].rx_queued = None;
-            inner.endpoints[i].rx_setup = false;
-            inner.endpoints[i].stalled_in = false;
-            inner.endpoints[i].stalled_out = false;
+        // Preserve allocations while resetting transfer state.
+        for ep in &mut self.inner_mut().endpoints {
+            *ep = EndpointState {
+                ep_type: ep.ep_type,
+                max_packet_size: ep.max_packet_size,
+                rx_buf: ep.rx_buf,
+                tx_buf: ep.tx_buf,
+                ..EndpointState::new()
+            };
         }
 
         // Disable all endpoints except EP0
@@ -861,6 +887,11 @@ impl UsbBusTrait for UsbBus {
 
         // Configure allocated non-zero endpoints
         for i in 1..NUM_ENDPOINTS {
+            #[cfg(feature = "embassy-usb")]
+            if self.embassy_mode {
+                break;
+            }
+            let inner = self.inner();
             if inner.ep_alloc_mask & (1 << i) == 0 {
                 continue;
             }
@@ -913,8 +944,7 @@ impl UsbBusTrait for UsbBus {
             return Err(UsbError::InvalidEndpoint);
         }
 
-        let inner = self.inner_mut();
-        let state = &mut inner.endpoints[ep];
+        let state = &self.inner().endpoints[ep];
 
         if state.ep_type.is_none() {
             return Err(UsbError::InvalidEndpoint);
@@ -969,8 +999,7 @@ impl UsbBusTrait for UsbBus {
             return Err(UsbError::InvalidEndpoint);
         }
 
-        let inner = self.inner_mut();
-        let state = &mut inner.endpoints[ep];
+        let state = &self.inner().endpoints[ep];
 
         if state.ep_type.is_none() {
             return Err(UsbError::InvalidEndpoint);
@@ -1156,6 +1185,10 @@ impl UsbBusTrait for UsbBus {
 
         // --- Stall ---
         if istat & ISTAT_STALL != 0 {
+            #[cfg(feature = "embassy-usb")]
+            if self.embassy_mode {
+                usb.endpt(0).modify(|_, w| w.epstall().clear_bit());
+            }
             usb.istat().write(|w| unsafe { w.bits(ISTAT_STALL) });
         }
 
@@ -1190,6 +1223,14 @@ impl UsbBusTrait for UsbBus {
             let inner = self.inner_mut();
             let state = &mut inner.endpoints[ep];
 
+            #[cfg(feature = "embassy-usb")]
+            if self.embassy_mode {
+                if is_tx {
+                    state.tx_hardware_odd = !is_odd;
+                } else {
+                    state.rx_hardware_odd = !is_odd;
+                }
+            }
             if is_tx {
                 // IN transfer complete
                 ep_in_complete |= 1 << ep;
@@ -1205,6 +1246,10 @@ impl UsbBusTrait for UsbBus {
                     state.rx_ready = true;
                     state.rx_complete_odd = is_odd;
                     state.rx_queued = None;
+                    #[cfg(feature = "embassy-usb")]
+                    if self.embassy_mode {
+                        break;
+                    }
                     // After SETUP, unfreeze (clear TXSUSPENDTOKENBUSY).
                     // Whole-register write — see reset(). This both clears
                     // the freeze and leaves USBENSOFEN set.

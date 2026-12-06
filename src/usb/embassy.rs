@@ -419,6 +419,10 @@ impl driver::Bus for Bus {
         with_state(|state| {
             NVIC::mask(pac::Interrupt::USB0);
             let usb = usb_regs();
+            state
+                .usb
+                .remote_wakeup_pending
+                .store(false, Ordering::Relaxed);
             usb.inten().write(|w| w);
             usb.control().write(|w| w);
             usb.ctl().write(|w| w);
@@ -483,7 +487,28 @@ impl driver::Bus for Bus {
     }
 
     async fn remote_wakeup(&mut self) -> Result<(), Unsupported> {
-        Err(Unsupported)
+        // embassy-usb checks whether the host armed remote wakeup.
+        let (core_hz, epoch) = with_state(|state| {
+            if !state.active || !state.suspended {
+                return Err(Unsupported);
+            }
+            Ok((state.usb.core_hz, state.epoch[0]))
+        })?;
+        wait_remote_wakeup_idle(core_hz);
+        with_state(|state| {
+            if !state.active || state.reset || state.epoch[0] != epoch {
+                return Err(Unsupported);
+            }
+            if state.suspended {
+                state.usb.signal_remote_wakeup().map_err(|_| Unsupported)?;
+                // Embassy treats successful signaling as leaving suspend.
+                // Hardware still waits for host traffic before servicing IN
+                // tokens. A fresh SLEEP can put this bus back in suspend.
+                state.suspended = false;
+                state.reported_suspend = false;
+            }
+            Ok(())
+        })
     }
 }
 

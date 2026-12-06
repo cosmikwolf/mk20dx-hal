@@ -142,6 +142,16 @@ fn main() -> ! {
 Features `mk20d5` and `mk20d7` are **mutually exclusive** — selecting both
 is a compile error.
 
+## USB remote wakeup
+
+With Embassy, use `UsbDevice::remote_wakeup().await` and advertise remote
+wakeup in the USB configuration. With `usb-device`, set
+`supports_remote_wakeup(true)` on the builder and call
+`mk20dx_hal::usb::UsbBus::remote_wakeup(&device)` from the context that
+polls the device. Both paths require the host to arm remote wakeup.
+Keep USB and the configured core clock running during suspend so the
+controller can signal resume.
+
 ## Building
 
 ```bash

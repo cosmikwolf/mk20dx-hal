@@ -128,6 +128,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::clocks::Clocks;
 use crate::pac;
 use usb_device::bus::{PollResult, UsbBus as UsbBusTrait};
+use usb_device::device::{UsbDevice, UsbDeviceState};
 use usb_device::endpoint::{EndpointAddress, EndpointType};
 use usb_device::{UsbDirection, UsbError};
 
@@ -185,6 +186,30 @@ fn usb_regs() -> &'static pac::usb0::RegisterBlock {
     // SAFETY: PTR is a valid pointer to the USB0 register block, which is
     // memory-mapped I/O that exists for the lifetime of the program.
     unsafe { &*pac::Usb0::PTR }
+}
+
+fn wait_remote_wakeup_idle(core_hz: u32) {
+    // USB 2.0 §7.1.7.7 requires five milliseconds of continuous idle.
+    // SLEEP is raised after three milliseconds. Wait three more to leave
+    // margin for the clock tolerance, then check for host activity again.
+    cortex_m::asm::delay(core_hz.div_ceil(1_000) * 3);
+}
+
+fn wait_core_cycles(cycles: u32) {
+    use cortex_m::peripheral::DWT;
+    if DWT::cycle_counter_enabled() {
+        let start = DWT::cycle_count();
+        if DWT::cycle_count() != start {
+            while DWT::cycle_count().wrapping_sub(start) < cycles {
+                core::hint::spin_loop();
+            }
+            return;
+        }
+    }
+    // Cortex-M4's aligned delay loop takes at least the requested cycles
+    // and typically about three times that. The requested interval leaves
+    // margin on both ends of the USB 1–15 ms window.
+    cortex_m::asm::delay(cycles);
 }
 
 /// Read-modify-write `INTEN` with interrupts masked. `poll()` changes
@@ -450,6 +475,8 @@ pub struct UsbBus {
     /// bus only (the constructors consume `pac::Usb0`).
     bufs: *mut UsbBuffer,
     bufs_len: usize,
+    core_hz: u32,
+    remote_wakeup_pending: AtomicBool,
     /// SOFTOKEN is wanted in `INTEN`. Kept here because `enable()` resets the
     /// module, which clears `INTEN`, and must then write it back.
     sof_irq: AtomicBool,
@@ -471,13 +498,15 @@ impl UsbBus {
     /// needs only the buffers past these.
     pub const TAIL_BUFFERS: usize = TAIL_BUFS;
 
-    fn new(bufs: *mut UsbBuffer, bufs_len: usize) -> Self {
+    fn new(bufs: *mut UsbBuffer, bufs_len: usize, core_hz: u32) -> Self {
         Self {
             inner: UnsafeCell::new(Inner::new()),
             #[cfg(feature = "embassy-usb")]
             embassy_mode: false,
             bufs,
             bufs_len,
+            core_hz,
+            remote_wakeup_pending: AtomicBool::new(false),
             sof_irq: AtomicBool::new(false),
             sof_pending: AtomicBool::new(false),
         }
@@ -506,7 +535,7 @@ impl UsbBus {
     ) -> Self {
         let _ = usb0;
         setup_usb_clock(sim, clocks);
-        Self::new(buffers.as_mut_ptr(), buffers.len())
+        Self::new(buffers.as_mut_ptr(), buffers.len(), clocks.core_clk().to_raw())
     }
 
     /// The packet buffer `n`: `0..TAIL_BUFS` in the BDT tail, then `bufs`.
@@ -542,9 +571,77 @@ impl UsbBus {
     /// Call it before or after the device is built. The setting survives a
     /// USB bus reset.
     pub fn enable_sof_interrupt(&self, enable: bool) {
-        self.sof_irq.store(enable, Ordering::Relaxed);
         // The clock gate is on: `usb_bus()` set it before this value exists.
-        inten_modify(|w| w.softoken().bit(enable));
+        inten_modify(|w| {
+            self.sof_irq.store(enable, Ordering::Relaxed);
+            w.softoken().bit(enable || self.remote_wakeup_pending.load(Ordering::Relaxed))
+        });
+    }
+
+    /// Signal remote wakeup for a suspended `usb-device` device.
+    ///
+    /// Set [`UsbDeviceBuilder::supports_remote_wakeup`](usb_device::device::UsbDeviceBuilder::supports_remote_wakeup)
+    /// when building the device. The stack tracks the host's permission to
+    /// wake it. Call this from the context that normally polls the device,
+    /// then continue polling to receive the host's response.
+    ///
+    /// Returns [`UsbError::InvalidState`] if the device is awake, the host
+    /// has not authorized wakeup, or a wakeup is already pending.
+    /// [`UsbError::WouldBlock`] indicates that bus activity took precedence.
+    ///
+    /// This call waits for the USB idle interval and drives a timed resume
+    /// pulse. Maskable interrupts are held off only while driving the pulse.
+    pub fn remote_wakeup(device: &UsbDevice<'_, Self>) -> usb_device::Result<()> {
+        if device.state() != UsbDeviceState::Suspend || !device.remote_wakeup_enabled() {
+            return Err(UsbError::InvalidState);
+        }
+
+        let bus = device.bus();
+        if bus.remote_wakeup_pending.load(Ordering::Relaxed) {
+            return Err(UsbError::InvalidState);
+        }
+        wait_remote_wakeup_idle(bus.core_hz);
+        cortex_m::interrupt::free(|_| bus.signal_remote_wakeup())
+    }
+
+    // Call with interrupts masked. This serializes CTL updates and bounds
+    // the resume pulse even when another interrupt is ready to run.
+    fn signal_remote_wakeup(&self) -> usb_device::Result<()> {
+        let usb = usb_regs();
+        if !usb.inten().read().resumeen().bit_is_set()
+            || self.remote_wakeup_pending.load(Ordering::Relaxed)
+        {
+            return Err(UsbError::InvalidState);
+        }
+        let status = usb.istat().read().bits();
+        let ctl = usb.ctl().read();
+        if status & (ISTAT_RESUME | ISTAT_USBRST | ISTAT_TOKDNE | ISTAT_SOFTOK) != 0
+            || !ctl.jstate().bit_is_set()
+            || ctl.txsuspendtokenbusy().bit_is_set()
+        {
+            return Err(UsbError::WouldBlock);
+        }
+
+        // RESUME reflects line activity, including activity driven here.
+        // Use valid host frames or tokens to detect the handoff instead.
+        self.remote_wakeup_pending.store(true, Ordering::Relaxed);
+        usb.inten().modify(|_, w| w.resumeen()._0().softoken()._1());
+
+        // Whole-register writes avoid copying TXSUSPENDTOKENBUSY back to CTL.
+        usb.ctl().write(|w| w.usbensofen()._1().resume().set_bit());
+        cortex_m::asm::dsb();
+        wait_core_cycles(self.core_hz.div_ceil(1_000_000) * 1_250);
+        // Clear events left by the earlier suspend or our own K-state.
+        usb.istat().write(|w| unsafe { w.bits(ISTAT_SLEEP | ISTAT_RESUME) });
+        usb.ctl().write(|w| w.usbensofen()._1());
+        Ok(())
+    }
+
+    fn end_remote_wakeup(&self, suspended: bool) {
+        inten_modify(|w| {
+            self.remote_wakeup_pending.store(false, Ordering::Relaxed);
+            w.resumeen().bit(suspended).softoken().bit(self.sof_irq.load(Ordering::Relaxed))
+        });
     }
 
     /// Return `true` once for each `poll()` that saw a SOF token, and clear the flag.
@@ -816,6 +913,7 @@ impl UsbBusTrait for UsbBus {
         // says "When not in suspend mode this interrupt must be disabled",
         // because the flag follows DP/DM activity. suspend() turns it on.
         // Matches usb_dev.c, whose INTEN has no RESUMEEN.
+        self.remote_wakeup_pending.store(false, Ordering::Relaxed);
         let sof = self.sof_irq.load(Ordering::Relaxed);
         usb.inten().write(|w| {
             w.usbrsten()._1()
@@ -923,8 +1021,8 @@ impl UsbBusTrait for UsbBus {
             });
         }
 
-        // A bus reset also ends suspend: RESUME goes off again.
-        inten_modify(|w| w.resumeen()._0());
+        // A bus reset ends suspend and cancels any local wakeup.
+        self.end_remote_wakeup(false);
 
         // Clear all pending interrupts
         usb.istat().write(|w| unsafe { w.bits(0xFF) });
@@ -1140,6 +1238,9 @@ impl UsbBusTrait for UsbBus {
         // Out of suspend: RESUME must be off again (see enable()). usb-device
         // calls this for any event that ends a suspend, not only RESUME.
         self.disable_resume_irq();
+        if self.remote_wakeup_pending.load(Ordering::Relaxed) {
+            self.end_remote_wakeup(false);
+        }
     }
 
     // --- Polling ---
@@ -1181,6 +1282,15 @@ impl UsbBusTrait for UsbBus {
         if istat & ISTAT_SOFTOK != 0 {
             usb.istat().write(|w| unsafe { w.bits(ISTAT_SOFTOK) });
             self.sof_pending.store(true, Ordering::Relaxed);
+        }
+
+        if self.remote_wakeup_pending.load(Ordering::Relaxed)
+            && istat & (ISTAT_SOFTOK | ISTAT_TOKDNE) != 0
+        {
+            self.end_remote_wakeup(false);
+            // Keep TOKDNE pending so the next poll can process the token.
+            usb.istat().write(|w| unsafe { w.bits(ISTAT_SLEEP | ISTAT_RESUME) });
+            return PollResult::Resume;
         }
 
         // --- Stall ---
@@ -1295,6 +1405,12 @@ impl UsbBusTrait for UsbBus {
 
         if istat & ISTAT_SLEEP != 0 {
             usb.istat().write(|w| unsafe { w.bits(ISTAT_SLEEP) });
+            if self.remote_wakeup_pending.load(Ordering::Relaxed) {
+                // The link returned to idle without a host frame. Re-arm
+                // ordinary host resume detection for the next event.
+                usb.istat().write(|w| unsafe { w.bits(ISTAT_RESUME) });
+                self.end_remote_wakeup(true);
+            }
             return PollResult::Suspend;
         }
 
@@ -1314,6 +1430,7 @@ impl UsbBusTrait for UsbBus {
         let usb = usb_regs();
 
         // Disable USB to drop D+ pullup (whole-register write — see reset()).
+        self.end_remote_wakeup(false);
         usb.ctl().write(|w| w.usbensofen()._0());
 
         // Short delay for host to detect disconnect
@@ -1372,7 +1489,7 @@ impl UsbBusExt for pac::Usb0 {
         // `self` (USB0) is consumed, so this runs once and the bus is the only
         // user of EP_BUFS. A raw pointer, no reference to the static.
         let bufs = (&raw mut EP_BUFS).cast::<UsbBuffer>();
-        UsbBus::new(bufs, MAX_BUFS - TAIL_BUFS)
+        UsbBus::new(bufs, MAX_BUFS - TAIL_BUFS, clocks.core_clk().to_raw())
     }
 }
 

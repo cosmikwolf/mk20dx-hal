@@ -136,13 +136,28 @@ fn main() -> ! {
 | `rt` | Cortex-M runtime (`cortex-m-rt`) with interrupt vectors |
 | `defmt` | `defmt::Format` derives on error and status types |
 | `async` | Async support via `embassy-sync` + `embedded-hal-async` |
+| `embassy-usb` | Embassy full-speed USB device driver for USB0 |
 | `critical-section` | Forward `critical-section` feature to the PAC |
 | `usb-endpoints-4` | USB endpoints 0-3 only: 1,152 B of USB RAM in place of 4,608 B (640 B with `UsbBus::with_buffers` for EP0 + EP1 OUT/IN) |
 
 Features `mk20d5` and `mk20d7` are **mutually exclusive** — selecting both
 is a compile error.
 
-## USB remote wakeup
+## Embassy USB
+
+Enable `embassy-usb` and pass `usb::embassy::Driver` to an Embassy USB
+builder. Bind the USB0 vector to `usb::embassy::on_interrupt()` before
+constructing the driver. The driver unmasks USB0 when the device starts.
+Supply a critical-section implementation, for example
+`cortex-m/critical-section-single-core`. Use 64 bytes for EP0.
+
+The driver supports full-speed bulk and interrupt endpoints. USB0 has
+one stall bit per endpoint number, so each IN or OUT direction uses a
+separate number. With `usb-endpoints-4`, EP0 leaves three numbers for
+class endpoints. For `Driver::with_buffers`, budget four buffers for
+EP0 plus two per class endpoint and subtract `UsbBus::TAIL_BUFFERS`.
+
+### USB remote wakeup
 
 With Embassy, use `UsbDevice::remote_wakeup().await` and advertise remote
 wakeup in the USB configuration. With `usb-device`, set
@@ -151,6 +166,52 @@ wakeup in the USB configuration. With `usb-device`, set
 polls the device. Both paths require the host to arm remote wakeup.
 Keep USB and the configured core clock running during suspend so the
 controller can signal resume.
+
+### Teensy USB validation
+
+The [CDC echo fixture](examples/embassy-usb-cdc) exercises Embassy USB
+without RMK or an Embassy time driver. It uses a pull-up on Teensy pin 2
+(PTD0). Momentarily connect pin 2 to GND to request remote wakeup.
+
+Build from the repository root and flash the HEX using the loader for
+your Teensy model.
+
+```sh
+# Teensy 3.0 (MK20DX128)
+cargo build --release --manifest-path examples/embassy-usb-cdc/Cargo.toml \
+  --target-dir target/usb-cdc --no-default-features --features mk20d5,usb-endpoints-4
+
+# Teensy 3.1 or 3.2 (MK20DX256)
+cargo build --release --manifest-path examples/embassy-usb-cdc/Cargo.toml \
+  --target-dir target/usb-cdc
+
+arm-none-eabi-objcopy -O ihex \
+  target/usb-cdc/thumbv7em-none-eabi/release/mk20dx-embassy-usb-cdc teensy-usb-echo.hex
+```
+
+On a USB host, use the following checks. A Beagle USB 12 trace can show
+enumeration, control requests and when packet traffic resumes.
+
+- Verify 64-byte EP0 and CDC enumeration at full speed. Check that the
+  SET_ADDRESS status stage completes before the address changes.
+- Open the serial port in raw mode with local echo disabled. Check the
+  returned bytes for short, exactly 64-byte, and multi-packet writes.
+  Close and reopen the port, then repeat after a USB reset or reconnect.
+- Suspend the device with remote wakeup armed. Confirm that the host sent
+  `SET_FEATURE(DEVICE_REMOTE_WAKEUP)`. Pulse pin 2 and verify that the host
+  resumes polling and echo still works at the same USB address. Repeat with
+  host-initiated resume and with remote wakeup disabled. In the disabled
+  case, the pin should leave the device suspended.
+- Verify the device's 1–15 ms resume drive and host handoff with a
+  capture that exposes the electrical signaling. A packet trace verifies
+  the resumed transfers. Record the chip, firmware revision, wakeup
+  setting and trace with the result.
+
+On Linux, the USB device's sysfs `power/wakeup` setting controls whether
+remote wakeup is enabled at the next suspend. `power/control=auto` permits
+runtime suspend and `power/runtime_status` reports its state. Host and
+class-driver policy determine when the port suspends.
+[Linux USB power management](https://docs.kernel.org/driver-api/usb/power-management.html)
 
 ## Building
 

@@ -327,7 +327,7 @@ fn local_address(addr: driver::EndpointAddress) -> EndpointAddress {
     )
 }
 
-impl driver::Driver<'static> for Driver {
+impl<'a> driver::Driver<'a> for Driver {
     type EndpointOut = Endpoint;
     type EndpointIn = Endpoint;
     type ControlPipe = ControlPipe;
@@ -709,5 +709,111 @@ impl driver::ControlPipe for ControlPipe {
 
     async fn accept_set_address(&mut self, addr: u8) {
         let _ = self.send_in(&[], Some(addr)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_driver(packet_buffers: usize) -> Driver {
+        // Allocation updates software state without accessing packet memory.
+        Driver::from_bus(UsbBus::new(
+            core::ptr::null_mut(),
+            packet_buffers - UsbBus::TAIL_BUFFERS,
+            48_000_000,
+        ))
+    }
+
+    #[test]
+    fn reserves_control_endpoint_and_allocates_each_direction_separately() {
+        let mut usb = test_driver(10);
+        let ep0 = usb.usb.inner().endpoints[0];
+        assert_eq!(ep0.max_packet_size, 64);
+        assert_ne!(ep0.rx_buf, NO_BUF);
+        assert_ne!(ep0.tx_buf, NO_BUF);
+
+        let out = usb
+            .alloc(Direction::Out, driver::EndpointType::Bulk, None, 64, 0)
+            .unwrap();
+        let in_ = usb
+            .alloc(Direction::In, driver::EndpointType::Bulk, None, 64, 0)
+            .unwrap();
+        assert_eq!(
+            out.addr,
+            driver::EndpointAddress::from_parts(1, Direction::Out)
+        );
+        assert_eq!(
+            in_.addr,
+            driver::EndpointAddress::from_parts(2, Direction::In)
+        );
+        let interrupt = usb
+            .alloc(Direction::In, driver::EndpointType::Interrupt, None, 8, 10)
+            .unwrap();
+        assert_eq!(interrupt.addr.index(), 3);
+        assert_eq!(interrupt.max_packet_size, 8);
+        assert_eq!(interrupt.interval_ms, 10);
+        assert_eq!(usb.usb.inner().next_buf, 10);
+    }
+
+    #[test]
+    fn invalid_allocations_leave_the_first_data_endpoint_free() {
+        let mut usb = test_driver(10);
+        let bulk = driver::EndpointType::Bulk;
+        let ep0 = driver::EndpointAddress::from_parts(0, Direction::In);
+        let out_ep1 = driver::EndpointAddress::from_parts(1, Direction::Out);
+        assert!(usb.alloc(Direction::In, bulk, Some(ep0), 64, 0).is_err());
+        assert!(usb
+            .alloc(Direction::In, bulk, Some(out_ep1), 64, 0)
+            .is_err());
+        assert!(usb.alloc(Direction::In, bulk, None, 0, 0).is_err());
+        assert!(usb.alloc(Direction::In, bulk, None, 65, 0).is_err());
+        assert!(usb
+            .alloc(
+                Direction::In,
+                driver::EndpointType::Isochronous,
+                None,
+                64,
+                1
+            )
+            .is_err());
+
+        let first = usb.alloc(Direction::In, bulk, None, 64, 0).unwrap();
+        assert_eq!(first.addr.index(), 1);
+        assert!(usb
+            .alloc(Direction::Out, bulk, Some(out_ep1), 64, 0)
+            .is_err());
+        assert_eq!(usb.usb.inner().next_buf, 6);
+    }
+
+    #[test]
+    fn reports_endpoint_number_exhaustion_with_buffers_remaining() {
+        let mut usb = test_driver(4 + 2 * NUM_ENDPOINTS);
+        for index in 1..NUM_ENDPOINTS {
+            let info = usb
+                .alloc(Direction::In, driver::EndpointType::Interrupt, None, 8, 10)
+                .unwrap();
+            assert_eq!(info.addr.index(), index);
+        }
+        assert!(usb
+            .alloc(Direction::Out, driver::EndpointType::Interrupt, None, 8, 10)
+            .is_err());
+        assert_eq!(
+            usb.usb.inner().next_buf as usize,
+            4 + 2 * (NUM_ENDPOINTS - 1)
+        );
+    }
+
+    #[test]
+    fn reports_buffer_exhaustion_without_claiming_an_endpoint() {
+        let mut usb = test_driver(7);
+        usb.alloc(Direction::Out, driver::EndpointType::Bulk, None, 64, 0)
+            .unwrap();
+        assert!(usb
+            .alloc(Direction::In, driver::EndpointType::Bulk, None, 64, 0)
+            .is_err());
+        assert_eq!(usb.used, 0b11);
+        assert_eq!(usb.usb.inner().next_buf, 6);
+        assert_eq!(usb.usb.inner().endpoints[2].tx_buf, NO_BUF);
     }
 }

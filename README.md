@@ -167,51 +167,7 @@ polls the device. Both paths require the host to arm remote wakeup.
 Keep USB and the configured core clock running during suspend so the
 controller can signal resume.
 
-### Teensy USB validation
-
-The [CDC echo fixture](examples/embassy-usb-cdc) exercises Embassy USB
-without RMK or an Embassy time driver. It uses a pull-up on Teensy pin 2
-(PTD0). Momentarily connect pin 2 to GND to request remote wakeup.
-
-Build from the repository root and flash the HEX using the loader for
-your Teensy model.
-
-```sh
-# Teensy 3.0 (MK20DX128)
-cargo build --release --manifest-path examples/embassy-usb-cdc/Cargo.toml \
-  --target-dir target/usb-cdc --no-default-features --features mk20d5,usb-endpoints-4
-
-# Teensy 3.1 or 3.2 (MK20DX256)
-cargo build --release --manifest-path examples/embassy-usb-cdc/Cargo.toml \
-  --target-dir target/usb-cdc
-
-arm-none-eabi-objcopy -O ihex \
-  target/usb-cdc/thumbv7em-none-eabi/release/mk20dx-embassy-usb-cdc teensy-usb-echo.hex
-```
-
-On a USB host, use the following checks. A Beagle USB 12 trace can show
-enumeration, control requests and when packet traffic resumes.
-
-- Verify 64-byte EP0 and CDC enumeration at full speed. Check that the
-  SET_ADDRESS status stage completes before the address changes.
-- Open the serial port in raw mode with local echo disabled. Check the
-  returned bytes for short, exactly 64-byte, and multi-packet writes.
-  Close and reopen the port, then repeat after a USB reset or reconnect.
-- Suspend the device with remote wakeup armed. Confirm that the host sent
-  `SET_FEATURE(DEVICE_REMOTE_WAKEUP)`. Pulse pin 2 and verify that the host
-  resumes polling and echo still works at the same USB address. Repeat with
-  host-initiated resume and with remote wakeup disabled. In the disabled
-  case, the pin should leave the device suspended.
-- Verify the device's 1–15 ms resume drive and host handoff with a
-  capture that exposes the electrical signaling. A packet trace verifies
-  the resumed transfers. Record the chip, firmware revision, wakeup
-  setting and trace with the result.
-
-On Linux, the USB device's sysfs `power/wakeup` setting controls whether
-remote wakeup is enabled at the next suspend. `power/control=auto` permits
-runtime suspend and `power/runtime_status` reports its state. Host and
-class-driver policy determine when the port suspends.
-[Linux USB power management](https://docs.kernel.org/driver-api/usb/power-management.html)
+For the Teensy bench procedure, see [USB host validation](STRATEGY.md#127-usb-host-validation).
 
 ## Building
 

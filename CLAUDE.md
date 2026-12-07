@@ -17,6 +17,8 @@ Application / Generic Drivers (use embedded-hal traits)
 ```
 
 See `STRATEGY.md` for the full implementation plan and `STATUS.md` for current progress.
+For USB bench work, use [USB host validation](STRATEGY.md#127-usb-host-validation)
+for the CDC fixture, Teensy pin wiring, and Beagle capture checks.
 
 ## Target Hardware
 

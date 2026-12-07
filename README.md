@@ -136,11 +136,38 @@ fn main() -> ! {
 | `rt` | Cortex-M runtime (`cortex-m-rt`) with interrupt vectors |
 | `defmt` | `defmt::Format` derives on error and status types |
 | `async` | Async support via `embassy-sync` + `embedded-hal-async` |
+| `embassy-usb` | Embassy full-speed USB device driver for USB0 |
 | `critical-section` | Forward `critical-section` feature to the PAC |
 | `usb-endpoints-4` | USB endpoints 0-3 only: 1,152 B of USB RAM in place of 4,608 B (640 B with `UsbBus::with_buffers` for EP0 + EP1 OUT/IN) |
 
 Features `mk20d5` and `mk20d7` are **mutually exclusive** — selecting both
 is a compile error.
+
+## Embassy USB
+
+Enable `embassy-usb` and pass `usb::embassy::Driver` to an Embassy USB
+builder. Bind the USB0 vector to `usb::embassy::on_interrupt()` before
+constructing the driver. The driver unmasks USB0 when the device starts.
+Supply a critical-section implementation, for example
+`cortex-m/critical-section-single-core`. Use 64 bytes for EP0.
+
+The driver supports full-speed bulk and interrupt endpoints. USB0 has
+one stall bit per endpoint number, so each IN or OUT direction uses a
+separate number. With `usb-endpoints-4`, EP0 leaves three numbers for
+class endpoints. For `Driver::with_buffers`, budget four buffers for
+EP0 plus two per class endpoint and subtract `UsbBus::TAIL_BUFFERS`.
+
+### USB remote wakeup
+
+With Embassy, use `UsbDevice::remote_wakeup().await` and advertise remote
+wakeup in the USB configuration. With `usb-device`, set
+`supports_remote_wakeup(true)` on the builder and call
+`mk20dx_hal::usb::UsbBus::remote_wakeup(&device)` from the context that
+polls the device. Both paths require the host to arm remote wakeup.
+Keep USB and the configured core clock running during suspend so the
+controller can signal resume.
+
+For the Teensy bench procedure, see [USB host validation](STRATEGY.md#127-usb-host-validation).
 
 ## Building
 

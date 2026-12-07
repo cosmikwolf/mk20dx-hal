@@ -629,7 +629,7 @@ cargo check --features mk20d7 --target thumbv7em-none-eabi
 cargo check --no-default-features --features mk20d5 --target thumbv7em-none-eabi
 ```
 
-Hardware: Flash to Teensy, verify USB enumeration.
+For enumeration, transfer, and wakeup checks, see [12.7 USB Host Validation](#127-usb-host-validation).
 
 ---
 
@@ -1130,8 +1130,6 @@ These tests cannot be performed with the current test suite and would require ad
 | Category | What | Why | Hardware Needed |
 |----------|------|-----|----------------|
 | I2C device communication | Read/write to real I2C slave | Bus protocol needs a responding device | I2C EEPROM (AT24C32) + 4.7kΩ pull-ups |
-| USB enumeration | Verify device appears on host | Requires USB host handshake | USB cable + host PC running `lsusb` |
-| USB data transfer | End-to-end host↔device I/O | Full CDC/HID class testing | USB cable + host test script |
 | PWM frequency accuracy | Measure actual output waveform | Register validation can't confirm analog output | Oscilloscope or logic analyzer |
 | PWM duty cycle accuracy | Measure analog duty cycle | Need time-domain measurement | Oscilloscope |
 | Delay absolute accuracy | Verify actual wall-clock timing | PIT crosscheck validates relative but not absolute | Oscilloscope or frequency counter |
@@ -1176,6 +1174,60 @@ cargo test --test async_i2c             # Pull-ups PTB0/PTB1
 # Run all
 cargo test
 ```
+
+### 12.7 USB Host Validation
+
+#### Test Fixture and Wiring
+
+The standalone [Embassy CDC echo fixture](examples/embassy-usb-cdc) runs
+independently of RMK and the Embassy time driver. Connect the Teensy to a USB
+host and use an inline analyzer such as the Beagle USB 12 for packet captures.
+The wake input uses an internal pull-up. Briefly connect Teensy pin 2
+(PTD0) to GND to request wakeup.
+
+#### Build and Flash
+
+Build from the repository root and flash the HEX using the loader for the
+selected Teensy model.
+
+```bash
+# Teensy 3.0 (MK20DX128)
+cargo build --release --manifest-path examples/embassy-usb-cdc/Cargo.toml \
+  --target-dir target/usb-cdc --no-default-features --features mk20d5,usb-endpoints-4
+
+# Teensy 3.1 or 3.2 (MK20DX256)
+cargo build --release --manifest-path examples/embassy-usb-cdc/Cargo.toml \
+  --target-dir target/usb-cdc
+
+arm-none-eabi-objcopy -O ihex \
+  target/usb-cdc/thumbv7em-none-eabi/release/mk20dx-embassy-usb-cdc teensy-usb-echo.hex
+```
+
+#### End-to-End Checks
+
+| Test | Description | Pass Criteria |
+|------|-------------|---------------|
+| Enumeration | Inspect the descriptors and address change with the USB analyzer | Full-speed CDC device with 64-byte EP0. The status stage of `SET_ADDRESS` completes at address 0 before traffic uses the assigned address. |
+| EP0 descriptor and STALL recovery | Request the full 70-byte configuration descriptor. Send an unsupported vendor request, then request the device descriptor. | The configuration descriptor arrives in 64- and 6-byte packets. The unsupported request returns STALL and the next standard request succeeds. |
+| CDC echo and reset | Use raw serial with local echo disabled. Send 1, 7, 63, 64, 65, 128, 513, and 4096-byte payloads. Close and reopen the port, then repeat after a USB reset. | Echo matches byte for byte across both opens and after reset. |
+| Host-initiated resume | Suspend the device, then resume it from the host. | Echo works at the same USB address after resume. |
+| Wakeup disabled | Suspend without host authorization and pulse PTD0. | The device stays suspended and the host's runtime active-time counter remains unchanged. |
+| Wakeup enabled | Confirm that the host sent `SET_FEATURE(DEVICE_REMOTE_WAKEUP)` and that its status stage completed. Suspend and pulse PTD0. | Host polling resumes at the same USB address. Echo works on the existing connection. |
+| Resume signaling | Measure electrical signaling with equipment that can resolve the device drive and host takeover. | The device drives resume for 1–15 ms and releases the bus for the host handoff. |
+
+#### Linux Runtime Suspend
+
+Set the target device's sysfs `power/control` to `auto` and use
+`power/runtime_status` to confirm suspend. Set `power/wakeup` to `enabled`
+or `disabled` for the corresponding case. With Linux CDC ACM, keep the
+serial port open for the enabled case and confirm that the host arms wakeup
+in the capture. Setting `power/control` to `on` initiates host resume.
+[Linux USB power management](https://docs.kernel.org/driver-api/usb/power-management.html)
+
+Record the chip, firmware revision, wakeup setting, and trace with the
+result. Use the packet capture to verify control transactions and resumed
+traffic. Record the device pulse width and host handoff separately from
+an electrical capture.
 
 ---
 

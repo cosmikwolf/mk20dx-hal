@@ -130,6 +130,31 @@ impl<const CH: u8> PitChannel<CH> {
     pub fn clear_interrupt(&mut self) {
         regs().tflg(CH as usize).write(|w| w.tif()._1());
     }
+
+    /// Update the load value (`LDVAL`) dynamically without restarting the running cycle.
+    ///
+    /// Per K20 RM §36.4.1.1 (Figure 36-25), the new value takes effect after the
+    /// current countdown expires.
+    pub fn set_load_value(&mut self, ticks: u32) {
+        regs()
+            .ldval(CH as usize)
+            .write(|w| unsafe { w.tsv().bits(ticks) });
+    }
+
+    /// Read the currently configured load value (`LDVAL`).
+    pub fn load_value(&self) -> u32 {
+        regs().ldval(CH as usize).read().tsv().bits()
+    }
+
+    /// Returns `true` if this PIT channel is currently running (`TCTRL[TEN]`).
+    pub fn is_running(&self) -> bool {
+        regs().tctrl(CH as usize).read().ten().is_1()
+    }
+}
+
+/// Control whether PIT timers freeze when halted in Debug mode (`PIT_MCR[FRZ]`).
+pub fn set_freeze_in_debug(freeze: bool) {
+    regs().mcr().modify(|_, w| w.frz().bit(freeze));
 }
 
 /// Extension trait for the PIT peripheral.

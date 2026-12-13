@@ -79,6 +79,45 @@ pub enum Prescaler {
     Div65536,
 }
 
+/// Pulse counter input pin selection (`CSR[TPS]`, RM §37.3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[repr(u8)]
+pub enum PulsePin {
+    /// Internal `CMP0` comparator output (`TPS = 0b00`).
+    Cmp0 = 0,
+    /// External `LPTMR0_ALT1` pin (`TPS = 0b01`, e.g. `PTA19`).
+    Alt1 = 1,
+    /// External `LPTMR0_ALT2` pin (`TPS = 0b10`, e.g. `PTC5`).
+    Alt2 = 2,
+    /// Alternate input 3 (`TPS = 0b11`).
+    Alt3 = 3,
+}
+
+/// Pulse counter active edge polarity (`CSR[TPP]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum PulsePolarity {
+    /// Active-high: increment counter on rising edge (`TPP = 0`).
+    RisingEdge,
+    /// Active-low: increment counter on falling edge (`TPP = 1`).
+    FallingEdge,
+}
+
+/// Glitch filter setting for Pulse Counter mode (`PSR[PBYP, PRESCALE, PCS]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum PulseFilter {
+    /// Bypass the glitch filter (`PBYP = 1`); count every edge directly.
+    Bypass,
+    /// Enable the glitch filter clocked by `clock`, requiring `2^(prescaler)`
+    /// consecutive stable clock cycles (`Div2` = 2 cycles .. `Div32768` = 32768 cycles).
+    GlitchFilter {
+        clock: LptmrClock,
+        cycles: Prescaler,
+    },
+}
+
 /// Low-Power Timer driver.
 pub struct Lptmr {
     _private: (),
@@ -218,6 +257,89 @@ impl Lptmr {
         });
     }
 
+    /// Start the timer in **Pulse Counter mode** (`CSR[TMS = 1]`, RM §37.4.3).
+    ///
+    /// Counts edges on `pin` (e.g. internal `PulsePin::Cmp0`, `Alt1`, or `Alt2`).
+    ///
+    /// - `polarity`: count rising (`RisingEdge`) or falling (`FallingEdge`) edges.
+    /// - `filter`: `PulseFilter::Bypass` counts raw edges directly;
+    ///   `PulseFilter::GlitchFilter` filters short pulses using the chosen clock.
+    /// - `compare`: compare match value (`CMR`; hardware sets `TCF` when `CNR`
+    ///   equals `compare` **and increments**, i.e. on pulse `compare + 1`).
+    /// - `free_running`: if `false` (`TFC = 0`), counter resets on compare match;
+    ///   if `true` (`TFC = 1`), counter only resets on 16-bit overflow.
+    pub fn start_pulse_counter(
+        &mut self,
+        pin: PulsePin,
+        polarity: PulsePolarity,
+        filter: PulseFilter,
+        compare: u16,
+        free_running: bool,
+    ) {
+        let lptmr = Self::regs();
+
+        // Disable timer while reconfiguring
+        lptmr.csr().write(|w| w.ten()._0());
+
+        // Configure glitch filter / prescaler register (PSR)
+        lptmr.psr().write(|w| match filter {
+            PulseFilter::Bypass => w.pbyp()._1().pcs()._01(),
+            PulseFilter::GlitchFilter { clock, cycles } => {
+                let w = match clock {
+                    LptmrClock::McgIrClk => w.pcs()._00(),
+                    LptmrClock::Lpo1kHz => w.pcs()._01(),
+                    LptmrClock::ErClk32k => w.pcs()._10(),
+                    LptmrClock::OscErClk => w.pcs()._11(),
+                };
+                match cycles {
+                    Prescaler::Bypass => w.pbyp()._1(),
+                    p => {
+                        let val = match p {
+                            Prescaler::Div2 => 0,
+                            Prescaler::Div4 => 1,
+                            Prescaler::Div8 => 2,
+                            Prescaler::Div16 => 3,
+                            Prescaler::Div32 => 4,
+                            Prescaler::Div64 => 5,
+                            Prescaler::Div128 => 6,
+                            Prescaler::Div256 => 7,
+                            Prescaler::Div512 => 8,
+                            Prescaler::Div1024 => 9,
+                            Prescaler::Div2048 => 10,
+                            Prescaler::Div4096 => 11,
+                            Prescaler::Div8192 => 12,
+                            Prescaler::Div16384 => 13,
+                            Prescaler::Div32768 => 14,
+                            Prescaler::Div65536 => 15,
+                            Prescaler::Bypass => unreachable!(),
+                        };
+                        w.pbyp()._0();
+                        unsafe { w.prescale().bits(val) }
+                    }
+                }
+            }
+        });
+
+        lptmr.cmr().write(|w| unsafe { w.compare().bits(compare) });
+
+        // RM §37.3.1: Configure CSR[5:1] while TEN=0, then set TEN=1 in a separate write.
+        lptmr.csr().write(|w| {
+            let w = w
+                .tms()
+                ._1()
+                .tfc()
+                .bit(free_running)
+                .tpp()
+                .bit(matches!(polarity, PulsePolarity::FallingEdge))
+                .tcf()
+                ._1()
+                .ten()
+                ._0();
+            unsafe { w.tps().bits(pin as u8) }
+        });
+        lptmr.csr().modify(|_, w| w.ten()._1());
+    }
+
     /// Non-blocking poll for compare match.
     ///
     /// Returns `Ok(())` when the compare flag is set, or `WouldBlock` if
@@ -277,3 +399,51 @@ impl Lptmr {
         pac::Lptmr0::steal()
     }
 }
+
+#[cfg(feature = "async")]
+mod async_lptmr {
+    use super::*;
+    use core::future::poll_fn;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::task::Poll;
+    use embassy_sync::waitqueue::AtomicWaker;
+
+    static LPTMR_WAKER: AtomicWaker = AtomicWaker::new();
+    static LPTMR_FIRED: AtomicBool = AtomicBool::new(false);
+
+    /// Interrupt handler helper for `pac::Interrupt::LPTimer`.
+    ///
+    /// Clears `CSR[TCF]` (w1c), disables `CSR[TIE]`, and wakes any awaiting task.
+    pub fn on_lptmr0_interrupt() {
+        let lptmr = Lptmr::regs();
+        if lptmr.csr().read().tcf().is_1() {
+            lptmr.csr().modify(|_, w| w.tcf()._1().tie()._0());
+            LPTMR_FIRED.store(true, Ordering::Release);
+            LPTMR_WAKER.wake();
+        }
+    }
+
+    impl Lptmr {
+        /// Asynchronously wait for the next LPTMR compare match (`TCF`).
+        ///
+        /// Clears any pending `TCF`, enables `TIE`, and awaits `pac::Interrupt::LPTimer`
+        /// wired to [`on_lptmr0_interrupt`].
+        pub async fn wait_compare(&mut self) {
+            LPTMR_FIRED.store(false, Ordering::Release);
+            self.clear_flag();
+            self.enable_interrupt();
+            poll_fn(|cx| {
+                LPTMR_WAKER.register(cx.waker());
+                if LPTMR_FIRED.swap(false, Ordering::AcqRel) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+    }
+}
+
+#[cfg(feature = "async")]
+pub use async_lptmr::on_lptmr0_interrupt;

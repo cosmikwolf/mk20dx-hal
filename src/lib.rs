@@ -58,6 +58,7 @@ pub mod dac;
 pub mod delay;
 pub mod dma;
 pub mod eeprom;
+pub mod ewm;
 pub mod flash;
 pub mod flash_config;
 pub mod gpio;

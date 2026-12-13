@@ -915,6 +915,82 @@ impl<FTM: sealed::FtmInstance, const CH: u8> FtmChannel<FTM, CH> {
         ftm.csc(CH as usize).modify(|_, w| w.dma()._0().chie()._0());
     }
 
+    /// Return the `CnV` channel value register address (`FTM_PTR + 0x10 + CH * 8`) for DMA.
+    pub fn value_dma_addr() -> u32 {
+        FTM::ptr() as u32 + 0x10 + (CH as u32) * 8
+    }
+
+    /// Return the DMAMUX request source for this FTM instance and channel (slots 24–35).
+    pub fn dma_source() -> crate::dma::DmaSource {
+        let base = if core::ptr::eq(FTM::ptr(), pac::Ftm0::PTR) {
+            24u8
+        } else if core::ptr::eq(FTM::ptr(), pac::Ftm1::PTR as *const pac::ftm0::RegisterBlock) {
+            32u8
+        } else {
+            34u8 // FTM2 on mk20d7
+        };
+        crate::dma::DmaSource::new(base + CH)
+    }
+
+    /// Stream a sequence of 16-bit duty-cycle values into `CnV` via eDMA on each
+    /// channel match event.
+    ///
+    /// Returns a [`DmaTransfer`](crate::dma::DmaTransfer) handle; call `.wait()` or
+    /// `.wait_async().await` (with `feature = "async"`), then [`disable_dma`](Self::disable_dma).
+    ///
+    /// **Note (K20 RM §35.3.7):** When `FTMEN = 0`, writing `CnSC` (such as
+    /// [`disable_dma`](Self::disable_dma)) resets the `CnV` write-buffer coherency
+    /// latch. Wait one PWM period before calling `disable_dma()` if the final
+    /// buffered `CnV` update must take effect on the next counter wrap.
+    pub fn write_duty_dma<'a, const DMA_CH: u8>(
+        &'a mut self,
+        duties: &'a [u16],
+        ch: &'a mut crate::dma::DmaChannel<DMA_CH>,
+    ) -> crate::dma::DmaTransfer<'a, DMA_CH> {
+        unsafe {
+            ch.configure_peripheral_write(
+                duties.as_ptr() as *const u8,
+                Self::value_dma_addr(),
+                crate::dma::TransferSize::Bits16,
+                duties.len() as u16,
+            );
+        }
+        ch.set_source(Self::dma_source());
+        ch.clear_done();
+        ch.clear_error();
+        self.clear_flag();
+        ch.enable_request();
+        self.enable_dma();
+        crate::dma::DmaTransfer { channel: ch }
+    }
+
+    /// Capture a sequence of 16-bit timestamps from `CnV` into `buf` via eDMA on
+    /// each input-capture edge event.
+    ///
+    /// Configure the channel for input capture first. Call `.wait()` or
+    /// `.wait_async().await`, then [`disable_dma`](Self::disable_dma).
+    pub fn capture_dma<'a, const DMA_CH: u8>(
+        &'a mut self,
+        buf: &'a mut [u16],
+        ch: &'a mut crate::dma::DmaChannel<DMA_CH>,
+    ) -> crate::dma::DmaTransfer<'a, DMA_CH> {
+        unsafe {
+            ch.configure_peripheral_read(
+                Self::value_dma_addr(),
+                buf.as_mut_ptr() as *mut u8,
+                crate::dma::TransferSize::Bits16,
+                buf.len() as u16,
+            );
+        }
+        ch.set_source(Self::dma_source());
+        ch.clear_done();
+        ch.clear_error();
+        self.clear_flag();
+        ch.enable_request();
+        self.enable_dma();
+        crate::dma::DmaTransfer { channel: ch }
+    }
+
     // --- Output initialization (OUTINIT) ---
 
     /// Set the initial output value for this channel.

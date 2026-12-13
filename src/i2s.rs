@@ -381,6 +381,40 @@ impl I2sTx {
         assert!(ch < 2, "I2S0 has 2 channels (0..=1)");
         pac::I2s0::PTR as u32 + 0x20 + (ch as u32) * 4
     }
+
+    /// Return the DMAMUX request source for `I2S0_TX` (slot 15).
+    pub fn dma_source() -> crate::dma::DmaSource {
+        crate::dma::DmaSource::I2S0_TX
+    }
+
+    /// Stream 32-bit audio words from `words` into `TDR[ch]` via eDMA (slot 15).
+    ///
+    /// Clears any stale FIFO error flags and arms `TCSR[FRDE]`. May be called
+    /// before [`enable`](Self::enable) so eDMA pre-fills the TX FIFO before
+    /// bit clocks begin (preventing initial `TCSR[FEF]` underrun).
+    /// Call `.wait()` (or `.wait_async().await`), then `set_dma_enabled(false)`.
+    pub fn write_dma<'a, const DMA_CH: u8>(
+        &mut self,
+        ch: u8,
+        words: &'a [u32],
+        dma_ch: &'a mut crate::dma::DmaChannel<DMA_CH>,
+    ) -> crate::dma::DmaTransfer<'a, DMA_CH> {
+        self.clear_flags();
+        unsafe {
+            dma_ch.configure_peripheral_write(
+                words.as_ptr() as *const u8,
+                Self::tdr_dma_addr(ch),
+                crate::dma::TransferSize::Bits32,
+                words.len() as u16,
+            );
+        }
+        dma_ch.set_source(Self::dma_source());
+        dma_ch.clear_done();
+        dma_ch.clear_error();
+        dma_ch.enable_request();
+        self.set_dma_enabled(true);
+        crate::dma::DmaTransfer { channel: dma_ch }
+    }
 }
 
 impl I2sRx {
@@ -549,6 +583,39 @@ impl I2sRx {
     pub fn rdr_dma_addr(ch: u8) -> u32 {
         assert!(ch < 2, "I2S0 has 2 channels (0..=1)");
         pac::I2s0::PTR as u32 + 0xA0 + (ch as u32) * 4
+    }
+
+    /// Return the DMAMUX request source for `I2S0_RX` (slot 14).
+    pub fn dma_source() -> crate::dma::DmaSource {
+        crate::dma::DmaSource::I2S0_RX
+    }
+
+    /// Receive 32-bit audio words from `RDR[ch]` into `buf` via eDMA (slot 14).
+    ///
+    /// Clears any stale FIFO error flags and arms `RCSR[FRDE]`. May be called
+    /// before [`enable`](Self::enable). Call `.wait()` (or `.wait_async().await`),
+    /// then `set_dma_enabled(false)`.
+    pub fn read_dma<'a, const DMA_CH: u8>(
+        &mut self,
+        ch: u8,
+        buf: &'a mut [u32],
+        dma_ch: &'a mut crate::dma::DmaChannel<DMA_CH>,
+    ) -> crate::dma::DmaTransfer<'a, DMA_CH> {
+        self.clear_flags();
+        unsafe {
+            dma_ch.configure_peripheral_read(
+                Self::rdr_dma_addr(ch),
+                buf.as_mut_ptr() as *mut u8,
+                crate::dma::TransferSize::Bits32,
+                buf.len() as u16,
+            );
+        }
+        dma_ch.set_source(Self::dma_source());
+        dma_ch.clear_done();
+        dma_ch.clear_error();
+        dma_ch.enable_request();
+        self.set_dma_enabled(true);
+        crate::dma::DmaTransfer { channel: dma_ch }
     }
 }
 

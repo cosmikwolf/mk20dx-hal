@@ -49,8 +49,39 @@ const FLASH_SIZE: u32 = 128 * 1024;
 const PROTECTION_REGION_SIZE: u32 = FLASH_SIZE / 32;
 
 // FTFL command codes
+const CMD_READ_1S_SECTION: u8 = 0x01;
 const CMD_ERASE_SECTOR: u8 = 0x09;
 const CMD_PROGRAM_LONGWORD: u8 = 0x06;
+const CMD_READ_ONCE: u8 = 0x41;
+const CMD_PROGRAM_ONCE: u8 = 0x43;
+
+/// FlexNVM Data Flash memory-mapped base address.
+pub const DATA_FLASH_BASE: u32 = 0x1000_0000;
+
+/// FlexNVM Data Flash sector size: 1 KB on both MK20D5 and MK20D7.
+pub const DATA_FLASH_SECTOR_SIZE: u32 = 1024;
+
+/// Maximum FlexNVM size in bytes (32 KB on MK20DX128 and MK20DX256).
+const DATA_FLASH_MAX_SIZE: u32 = 32 * 1024;
+
+/// FTFL address bit 23 selects the FlexNVM Data Flash block in FCCOB1..3.
+const FTFL_DATA_FLASH_BIT: u32 = 0x0080_0000;
+
+// FDPROT register offset from FTFL_BASE (8 bits, 4 KB per bit).
+const FDPROT_OFFSET: u32 = 0x17;
+
+/// Read margin level for `Read 1s Section` erase verification (RM Table 28-37).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[repr(u8)]
+pub enum ReadMargin {
+    /// Normal read level (`0x00`).
+    Normal = 0x00,
+    /// User margin level (`0x01`).
+    User = 0x01,
+    /// Factory margin level (`0x02`).
+    Factory = 0x02,
+}
 
 // FSTAT bit masks
 pub(crate) const FSTAT_CCIF: u8 = 0x80;
@@ -119,6 +150,16 @@ pub struct Flash {
     _ftfl: (),
 }
 
+/// Parts returned by [`FlashExt::split`].
+pub struct FlashParts {
+    /// Program flash driver (`0x0000_0000`, 128 KB / 256 KB).
+    pub flash: Flash,
+    /// FlexNVM Data Flash driver (`0x1000_0000`, up to 32 KB depending on `DEPART`).
+    pub data_flash: DataFlash,
+    /// FlexMemory EEPROM driver (`0x1400_0000`, up to 2 KB when partitioned).
+    pub eeprom: crate::eeprom::Eeprom,
+}
+
 /// Extension trait for the FTFL peripheral.
 pub trait FlashExt {
     /// Consume the PAC FTFL peripheral and return flash + EEPROM drivers.
@@ -126,11 +167,23 @@ pub trait FlashExt {
     /// Both drivers share the FTFL controller. The `Flash` handles program
     /// flash operations; the `Eeprom` handles FlexRAM/FlexNVM EEPROM.
     fn flash(self) -> (Flash, crate::eeprom::Eeprom);
+
+    /// Consume the PAC FTFL peripheral and return Program Flash, FlexNVM Data
+    /// Flash, and EEPROM drivers.
+    fn split(self) -> FlashParts;
 }
 
 impl FlashExt for pac::Ftfl {
     fn flash(self) -> (Flash, crate::eeprom::Eeprom) {
         (Flash { _ftfl: () }, crate::eeprom::Eeprom::new())
+    }
+
+    fn split(self) -> FlashParts {
+        FlashParts {
+            flash: Flash { _ftfl: () },
+            data_flash: DataFlash { _ftfl: () },
+            eeprom: crate::eeprom::Eeprom::new(),
+        }
     }
 }
 
@@ -275,6 +328,68 @@ impl Flash {
         unsafe { ptr::read_volatile((FTFL_BASE + FSEC_OFFSET) as *const u8) }
     }
 
+    /// Verify that a program flash sector is fully erased (`Read 1s Section`, CMD `0x01`).
+    ///
+    /// Returns `Ok(true)` if all longwords in the sector read as 1s at the
+    /// requested margin level, or `Ok(false)` if any bit is programmed.
+    pub fn verify_erased_sector(
+        &mut self,
+        address: u32,
+        margin: ReadMargin,
+    ) -> Result<bool, FlashError> {
+        let aligned = address & !(SECTOR_SIZE - 1);
+        if aligned >= FLASH_SIZE {
+            return Err(FlashError::OutOfBounds);
+        }
+        let num_longwords = (SECTOR_SIZE / 4) as u16;
+        read_1s_section_raw(aligned, num_longwords, margin)
+    }
+
+    /// Read a 4-byte record (`index` in `0..=15`) from the 64-byte Program Flash
+    /// IFR one-time programmable field (`Read Once`, CMD `0x41`, RM Table 28-56).
+    pub fn read_once(&mut self, index: u8) -> Result<[u8; 4], FlashError> {
+        if index > 0x0F {
+            return Err(FlashError::OutOfBounds);
+        }
+        cortex_m::interrupt::free(|_| unsafe {
+            while ptr::read_volatile(FTFL_FSTAT_ADDR) & FSTAT_CCIF == 0 {}
+            ptr::write_volatile((FTFL_BASE + FCCOB0_OFFSET) as *mut u8, CMD_READ_ONCE);
+            ptr::write_volatile((FTFL_BASE + FCCOB1_OFFSET) as *mut u8, index);
+            let fstat = launch_command(FTFL_FSTAT_ADDR);
+            Self::check_errors(fstat)?;
+            Ok([
+                ptr::read_volatile((FTFL_BASE + FCCOB4_OFFSET) as *const u8),
+                ptr::read_volatile((FTFL_BASE + FCCOB5_OFFSET) as *const u8),
+                ptr::read_volatile((FTFL_BASE + FCCOB6_OFFSET) as *const u8),
+                ptr::read_volatile((FTFL_BASE + FCCOB7_OFFSET) as *const u8),
+            ])
+        })
+    }
+
+    /// Permanently program a 4-byte record (`index` in `0..=15`) in the 64-byte
+    /// Program Flash IFR field (`Program Once`, CMD `0x43`, RM Table 28-58).
+    ///
+    /// # Safety
+    ///
+    /// **Irreversible one-time programmable (OTP) memory.** Records in the IFR
+    /// Program Once field can never be erased — not even by mass erase.
+    pub unsafe fn program_once(&mut self, index: u8, data: &[u8; 4]) -> Result<(), FlashError> {
+        if index > 0x0F {
+            return Err(FlashError::OutOfBounds);
+        }
+        cortex_m::interrupt::free(|_| {
+            while ptr::read_volatile(FTFL_FSTAT_ADDR) & FSTAT_CCIF == 0 {}
+            ptr::write_volatile((FTFL_BASE + FCCOB0_OFFSET) as *mut u8, CMD_PROGRAM_ONCE);
+            ptr::write_volatile((FTFL_BASE + FCCOB1_OFFSET) as *mut u8, index);
+            ptr::write_volatile((FTFL_BASE + FCCOB4_OFFSET) as *mut u8, data[0]);
+            ptr::write_volatile((FTFL_BASE + FCCOB5_OFFSET) as *mut u8, data[1]);
+            ptr::write_volatile((FTFL_BASE + FCCOB6_OFFSET) as *mut u8, data[2]);
+            ptr::write_volatile((FTFL_BASE + FCCOB7_OFFSET) as *mut u8, data[3]);
+            let fstat = launch_command(FTFL_FSTAT_ADDR);
+            Self::check_errors(fstat)
+        })
+    }
+
     /// Check FSTAT for error flags and return the appropriate error.
     fn check_errors(fstat: u8) -> Result<(), FlashError> {
         if fstat & FSTAT_FPVIOL != 0 {
@@ -356,6 +471,247 @@ impl NorFlash for Flash {
             let addr = offset + (i as u32) * 4;
             let data = [chunk[0], chunk[1], chunk[2], chunk[3]];
             self.program_longword(addr, &data)?;
+        }
+        Ok(())
+    }
+}
+/// Invalidate FMC flash speculation/cache buffers after an FTFL erase/program.
+#[inline]
+unsafe fn invalidate_fmc_cache() {
+    let fmc = &*pac::Fmc::PTR;
+    fmc.pfb0cr().modify(|r, w| unsafe { w.bits(r.bits() | (0xF << 20)) });
+    cortex_m::asm::dsb();
+    cortex_m::asm::isb();
+}
+
+/// Shared `Read 1s Section` (CMD `0x01`) helper for Program Flash and Data Flash.
+fn read_1s_section_raw(
+    ftfl_addr: u32,
+    num_longwords: u16,
+    margin: ReadMargin,
+) -> Result<bool, FlashError> {
+    cortex_m::interrupt::free(|_| unsafe {
+        while ptr::read_volatile(FTFL_FSTAT_ADDR) & FSTAT_CCIF == 0 {}
+        ptr::write_volatile(
+            (FTFL_BASE + FCCOB0_OFFSET) as *mut u8,
+            CMD_READ_1S_SECTION,
+        );
+        ptr::write_volatile(
+            (FTFL_BASE + FCCOB1_OFFSET) as *mut u8,
+            (ftfl_addr >> 16) as u8,
+        );
+        ptr::write_volatile(
+            (FTFL_BASE + FCCOB2_OFFSET) as *mut u8,
+            (ftfl_addr >> 8) as u8,
+        );
+        ptr::write_volatile((FTFL_BASE + FCCOB3_OFFSET) as *mut u8, ftfl_addr as u8);
+        ptr::write_volatile(
+            (FTFL_BASE + FCCOB4_OFFSET) as *mut u8,
+            (num_longwords >> 8) as u8,
+        );
+        ptr::write_volatile(
+            (FTFL_BASE + FCCOB5_OFFSET) as *mut u8,
+            num_longwords as u8,
+        );
+        ptr::write_volatile((FTFL_BASE + FCCOB6_OFFSET) as *mut u8, margin as u8);
+
+        let fstat = launch_command(FTFL_FSTAT_ADDR);
+        if fstat & FSTAT_FPVIOL != 0 {
+            Err(FlashError::ProtectionViolation)
+        } else if fstat & FSTAT_ACCERR != 0 {
+            Err(FlashError::AccessError)
+        } else {
+            Ok(fstat & FSTAT_MGSTAT0 == 0)
+        }
+    })
+}
+
+// --- FlexNVM Data Flash driver ---
+
+/// FlexNVM Data Flash driver (`0x1000_0000`, up to 32 KB in 1 KB sectors).
+///
+/// The usable capacity depends on the FlexNVM partition (`SIM_FCFG1[DEPART]`):
+/// unpartitioned chips expose all 32 KB as data flash; chips partitioned for
+/// EEPROM backup expose `0`, `8`, `16`, or `24` KB (RM Table 28-66).
+pub struct DataFlash {
+    _ftfl: (),
+}
+
+impl DataFlash {
+    /// Query the currently available Data Flash capacity in bytes from `SIM_FCFG1[DEPART]`.
+    pub fn size_bytes(&self) -> u32 {
+        // SAFETY: Reading SIM_FCFG1 is side-effect free.
+        let depart = unsafe { (&*pac::Sim::PTR).fcfg1().read().depart().bits() };
+        match depart {
+            0x0 | 0xB | 0xF => 32 * 1024,
+            0x1 => 24 * 1024,
+            0x2 | 0xA => 16 * 1024,
+            0x9 => 8 * 1024,
+            _ => 0,
+        }
+    }
+
+    /// Check if a Data Flash offset is hardware-protected via `FTFL_FDPROT`.
+    pub fn is_protected(&self, offset: u32) -> bool {
+        let cap = self.size_bytes();
+        if offset >= cap || cap == 0 {
+            return true;
+        }
+        let region = offset / (DATA_FLASH_MAX_SIZE / 8); // 4 KB per bit
+        let fdprot = unsafe { ptr::read_volatile((FTFL_BASE + FDPROT_OFFSET) as *const u8) };
+        (fdprot & (1 << region)) == 0
+    }
+
+    /// Erase a single 1 KB Data Flash sector containing `offset` (relative to `0x1000_0000`).
+    pub fn erase_sector(&mut self, offset: u32) -> Result<(), FlashError> {
+        let cap = self.size_bytes();
+        let aligned = offset & !(DATA_FLASH_SECTOR_SIZE - 1);
+        if aligned >= cap {
+            return Err(FlashError::OutOfBounds);
+        }
+        if self.is_protected(aligned) {
+            return Err(FlashError::Protected);
+        }
+
+        let ftfl_addr = FTFL_DATA_FLASH_BIT | aligned;
+        cortex_m::interrupt::free(|_| unsafe {
+            while ptr::read_volatile(FTFL_FSTAT_ADDR) & FSTAT_CCIF == 0 {}
+            ptr::write_volatile((FTFL_BASE + FCCOB0_OFFSET) as *mut u8, CMD_ERASE_SECTOR);
+            ptr::write_volatile(
+                (FTFL_BASE + FCCOB1_OFFSET) as *mut u8,
+                (ftfl_addr >> 16) as u8,
+            );
+            ptr::write_volatile(
+                (FTFL_BASE + FCCOB2_OFFSET) as *mut u8,
+                (ftfl_addr >> 8) as u8,
+            );
+            ptr::write_volatile((FTFL_BASE + FCCOB3_OFFSET) as *mut u8, ftfl_addr as u8);
+
+            let fstat = launch_command(FTFL_FSTAT_ADDR);
+            invalidate_fmc_cache();
+            Flash::check_errors(fstat)
+        })
+    }
+
+    /// Program a 4-byte aligned longword in Data Flash at `offset` (relative to `0x1000_0000`).
+    pub fn program_longword(&mut self, offset: u32, data: &[u8; 4]) -> Result<(), FlashError> {
+        let cap = self.size_bytes();
+        if offset & 0x3 != 0 {
+            return Err(FlashError::NotAligned);
+        }
+        if offset.saturating_add(4) > cap {
+            return Err(FlashError::OutOfBounds);
+        }
+        if self.is_protected(offset) {
+            return Err(FlashError::Protected);
+        }
+
+        let ftfl_addr = FTFL_DATA_FLASH_BIT | offset;
+        cortex_m::interrupt::free(|_| unsafe {
+            while ptr::read_volatile(FTFL_FSTAT_ADDR) & FSTAT_CCIF == 0 {}
+            ptr::write_volatile(
+                (FTFL_BASE + FCCOB0_OFFSET) as *mut u8,
+                CMD_PROGRAM_LONGWORD,
+            );
+            ptr::write_volatile(
+                (FTFL_BASE + FCCOB1_OFFSET) as *mut u8,
+                (ftfl_addr >> 16) as u8,
+            );
+            ptr::write_volatile(
+                (FTFL_BASE + FCCOB2_OFFSET) as *mut u8,
+                (ftfl_addr >> 8) as u8,
+            );
+            ptr::write_volatile((FTFL_BASE + FCCOB3_OFFSET) as *mut u8, ftfl_addr as u8);
+
+            // Little-endian Cortex-M byte order: addr+0..+3 -> FCCOB7..FCCOB4
+            ptr::write_volatile((FTFL_BASE + FCCOB7_OFFSET) as *mut u8, data[0]);
+            ptr::write_volatile((FTFL_BASE + FCCOB6_OFFSET) as *mut u8, data[1]);
+            ptr::write_volatile((FTFL_BASE + FCCOB5_OFFSET) as *mut u8, data[2]);
+            ptr::write_volatile((FTFL_BASE + FCCOB4_OFFSET) as *mut u8, data[3]);
+
+            let fstat = launch_command(FTFL_FSTAT_ADDR);
+            invalidate_fmc_cache();
+            Flash::check_errors(fstat)
+        })
+    }
+
+    /// Verify that a 1 KB Data Flash sector is fully erased (`Read 1s Section`, CMD `0x01`).
+    pub fn verify_erased_sector(
+        &mut self,
+        offset: u32,
+        margin: ReadMargin,
+    ) -> Result<bool, FlashError> {
+        let cap = self.size_bytes();
+        let aligned = offset & !(DATA_FLASH_SECTOR_SIZE - 1);
+        if aligned >= cap {
+            return Err(FlashError::OutOfBounds);
+        }
+        let num_longwords = (DATA_FLASH_SECTOR_SIZE / 4) as u16;
+        read_1s_section_raw(FTFL_DATA_FLASH_BIT | aligned, num_longwords, margin)
+    }
+}
+
+impl ErrorType for DataFlash {
+    type Error = FlashError;
+}
+
+impl ReadNorFlash for DataFlash {
+    const READ_SIZE: usize = 1;
+
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), FlashError> {
+        let cap = self.size_bytes();
+        let end = offset
+            .checked_add(bytes.len() as u32)
+            .ok_or(FlashError::OutOfBounds)?;
+        if end > cap {
+            return Err(FlashError::OutOfBounds);
+        }
+        let src = (DATA_FLASH_BASE + offset) as *const u8;
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = unsafe { ptr::read_volatile(src.add(i)) };
+        }
+        Ok(())
+    }
+
+    fn capacity(&self) -> usize {
+        self.size_bytes() as usize
+    }
+}
+
+impl NorFlash for DataFlash {
+    const WRITE_SIZE: usize = 4;
+    const ERASE_SIZE: usize = DATA_FLASH_SECTOR_SIZE as usize;
+
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), FlashError> {
+        let cap = self.size_bytes();
+        if from & (DATA_FLASH_SECTOR_SIZE - 1) != 0 || to & (DATA_FLASH_SECTOR_SIZE - 1) != 0 {
+            return Err(FlashError::NotAligned);
+        }
+        if from > to || to > cap {
+            return Err(FlashError::OutOfBounds);
+        }
+        let mut off = from;
+        while off < to {
+            self.erase_sector(off)?;
+            off += DATA_FLASH_SECTOR_SIZE;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), FlashError> {
+        let cap = self.size_bytes();
+        if offset & 0x3 != 0 || bytes.len() & 0x3 != 0 {
+            return Err(FlashError::NotAligned);
+        }
+        let end = offset
+            .checked_add(bytes.len() as u32)
+            .ok_or(FlashError::OutOfBounds)?;
+        if end > cap {
+            return Err(FlashError::OutOfBounds);
+        }
+        for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+            let addr = offset + (i as u32) * 4;
+            self.program_longword(addr, &[chunk[0], chunk[1], chunk[2], chunk[3]])?;
         }
         Ok(())
     }

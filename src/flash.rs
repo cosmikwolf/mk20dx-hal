@@ -195,6 +195,7 @@ impl Flash {
             ptr::write_volatile((FTFL_BASE + FCCOB3_OFFSET) as *mut u8, aligned as u8);
 
             let fstat = launch_command(FTFL_FSTAT_ADDR);
+            crate::fmc::invalidate_cache_raw();
             Self::check_errors(fstat)
         })
     }
@@ -243,6 +244,7 @@ impl Flash {
             ptr::write_volatile((FTFL_BASE + FCCOB7_OFFSET) as *mut u8, data[3]);
 
             let fstat = launch_command(FTFL_FSTAT_ADDR);
+            crate::fmc::invalidate_cache_raw();
             Self::check_errors(fstat)
         })
     }

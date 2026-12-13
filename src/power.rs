@@ -61,6 +61,13 @@ pub enum StopMode {
     Vlls2,
     /// Very Low-Leakage Stop 1 (minimal retention, wake via LLWU).
     Vlls1,
+    /// Very Low-Leakage Stop 0 (`mk20d5` only — lowest power; `por_detect` controls
+    /// `PORPO`: `true` keeps POR brownout circuit enabled, `false` disables it).
+    #[cfg(feature = "mk20d5")]
+    Vlls0 {
+        /// Keep the Power-On Reset detector active during VLLS0 (`PORPO = 0`).
+        por_detect: bool,
+    },
 }
 
 /// SMC power control driver.
@@ -173,6 +180,13 @@ impl PowerControl {
             StopMode::Vlls1 => {
                 smc.pmctrl().modify(|_, w| w.stopm()._100());
                 smc.vllsctrl().write(|w| w.vllsm()._001());
+            }
+            #[cfg(feature = "mk20d5")]
+            StopMode::Vlls0 { por_detect } => {
+                smc.pmctrl().modify(|_, w| w.stopm()._100());
+                smc.vllsctrl().write(|w| {
+                    w.vllsm()._000().porpo().bit(!por_detect)
+                });
             }
         }
 

@@ -1354,7 +1354,10 @@ fn setup_usb_clock(sim: &pac::Sim, clocks: &Clocks) {
     }
     #[cfg(feature = "mk20d5")]
     {
-        let _ = clocks;
+        assert!(
+            clocks.is_pll() && clocks.core_clk().to_raw() == 48_000_000,
+            "USB on mk20d5 requires a 48 MHz PLL clock"
+        );
         // SAFETY: USBDIV is a 3-bit field; value 0 fits.
         // 48 MHz PLL: 48 x 1/1 = 48 MHz (USBFRAC=0, USBDIV=0)
         sim.clkdiv2().write(|w| unsafe {

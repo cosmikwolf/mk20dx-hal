@@ -14,18 +14,47 @@ pub use embedded_hal::spi::{MODE_0, MODE_1, MODE_2, MODE_3};
 
 // ----- Configuration -----
 
+/// SPI bit transfer order (`CTAR[LSBFE]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum BitOrder {
+    /// Most-significant bit transferred first (`LSBFE = 0`, default).
+    MsbFirst,
+    /// Least-significant bit transferred first (`LSBFE = 1`).
+    LsbFirst,
+}
+
+/// DSPI Clock and Transfer Attributes Register selector (`PUSHR[CTAS]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[repr(u8)]
+pub enum Ctar {
+    /// `CTAR0` (default for `SpiBus` operations).
+    Ctar0 = 0,
+    /// `CTAR1` (secondary transfer profile).
+    Ctar1 = 1,
+}
+
 /// SPI bus configuration.
+#[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub baudrate: Hertz,
     pub mode: Mode,
+    /// Frame size in bits (`4..=16`, default `8`). Maps to `CTAR[FMSZ] = frame_bits - 1`.
+    pub frame_bits: u8,
+    /// Bit order (`MsbFirst` or `LsbFirst`, default `MsbFirst`). Maps to `CTAR[LSBFE]`.
+    pub bit_order: BitOrder,
 }
 
 impl Config {
-    /// Create a new configuration with the given baud rate, defaulting to MODE_0.
+    /// Create a new configuration with the given baud rate, defaulting to `MODE_0`,
+    /// 8-bit frames, and MSB-first order.
     pub fn new(baudrate: Hertz) -> Self {
         Config {
             baudrate,
             mode: MODE_0,
+            frame_bits: 8,
+            bit_order: BitOrder::MsbFirst,
         }
     }
 
@@ -33,6 +62,54 @@ impl Config {
     pub fn mode(mut self, mode: Mode) -> Self {
         self.mode = mode;
         self
+    }
+
+    /// Set the frame size in bits (`4..=16`, clamped).
+    pub fn frame_bits(mut self, bits: u8) -> Self {
+        self.frame_bits = bits.clamp(4, 16);
+        self
+    }
+
+    /// Set the bit order (`MsbFirst` or `LsbFirst`).
+    pub fn bit_order(mut self, order: BitOrder) -> Self {
+        self.bit_order = order;
+        self
+    }
+}
+
+/// SPI slave configuration (`CTAR0_SLAVE`, K20 RM §45.3.4).
+#[derive(Clone, Copy, Debug)]
+pub struct SlaveConfig {
+    pub mode: Mode,
+    /// Frame size in bits (`4..=16`, default `8`).
+    pub frame_bits: u8,
+}
+
+impl SlaveConfig {
+    /// Create a slave configuration with `MODE_0` and 8-bit frames.
+    pub fn new() -> Self {
+        Self {
+            mode: MODE_0,
+            frame_bits: 8,
+        }
+    }
+
+    /// Set clock polarity and phase.
+    pub fn mode(mut self, mode: Mode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Set the slave frame size in bits (`4..=16`, clamped).
+    pub fn frame_bits(mut self, bits: u8) -> Self {
+        self.frame_bits = bits.clamp(4, 16);
+        self
+    }
+}
+
+impl Default for SlaveConfig {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -73,6 +150,11 @@ impl sealed::SpiInstance for Spi1 {}
 
 /// SPI master driver.
 pub struct Spi<SPI> {
+    _spi: PhantomData<SPI>,
+}
+
+/// SPI slave driver (`MCR[MSTR] = 0`).
+pub struct SpiSlave<SPI> {
     _spi: PhantomData<SPI>,
 }
 
@@ -174,11 +256,34 @@ pub fn frame_bus_cycles(bits: u32, br: u8, pbr: u8, dbr: bool, delays: [(u8, u8)
 /// [15:0]  TXDATA — Transmit data
 /// ```
 pub const fn pack_pushr(data: u16, pcs: u8, cont: bool, eoq: bool) -> u32 {
+    pack_pushr_ctar(data, Ctar::Ctar0, pcs, cont, eoq)
+}
+
+/// Build a PUSHR command word selecting either `CTAR0` or `CTAR1` (`PUSHR[CTAS]`).
+pub const fn pack_pushr_ctar(data: u16, ctar: Ctar, pcs: u8, cont: bool, eoq: bool) -> u32 {
     let mut word = data as u32;
     word |= ((pcs & 0x3F) as u32) << 16;
+    word |= ((ctar as u8 & 0x07) as u32) << 28;
     if cont { word |= 1 << 31; }
     if eoq { word |= 1 << 27; }
     word
+}
+
+/// Extension trait for creating SPI slave drivers (`MCR[MSTR] = 0`).
+///
+/// Configure the hardware `PCS0/SS` pin separately (typically ALT2) so the
+/// external master can select this slave.
+pub trait SpiSlaveExt<SCK, MOSI, MISO>: Sized {
+    type Instance: sealed::SpiInstance;
+
+    fn spi_slave(
+        self,
+        _sck: SCK,
+        _mosi: MOSI,
+        _miso: MISO,
+        config: SlaveConfig,
+        sim: &pac::Sim,
+    ) -> SpiSlave<Self::Instance>;
 }
 
 // ----- Extension Trait -----
@@ -204,7 +309,7 @@ pub trait SpiExt<SCK, MOSI, MISO>: Sized {
 // ----- Per-instance macro -----
 
 macro_rules! spi_impl {
-    ($PacType:ty, $Instance:ty, $ctar_fn:ident, $pushr_fn:ident, $scgc_field:ident,
+    ($PacType:ty, $Instance:ty, $ctar_fn:ident, $ctar_slave_fn:ident, $pushr_fn:ident, $pushr_slave_fn:ident, $scgc_field:ident,
      $SckPin:path, $MosiPin:path, $MisoPin:path,
      $tx_source:expr, $rx_source:expr) => {
         impl Spi<$Instance> {
@@ -213,9 +318,47 @@ macro_rules! spi_impl {
                 unsafe { &*<$PacType>::PTR }
             }
 
-            fn init(config: Config, bus_clk: u32) -> Self {
+            fn write_ctar(ctar_idx: usize, config: &Config, bus_clk: u32) {
                 let spi = Self::regs();
                 let (br, pbr, dbr) = calc_baud(bus_clk, config.baudrate.to_raw());
+                let fmsz = config.frame_bits.clamp(4, 16) - 1;
+                spi.$ctar_fn(ctar_idx).write(|w| {
+                    let w = match config.mode.polarity {
+                        Polarity::IdleHigh => w.cpol().idle_high(),
+                        Polarity::IdleLow => w.cpol().idle_low(),
+                    };
+                    let w = match config.mode.phase {
+                        Phase::CaptureOnSecondTransition => w.cpha().capture_following(),
+                        Phase::CaptureOnFirstTransition => w.cpha().capture_leading(),
+                    };
+                    let w = match pbr {
+                        0 => w.pbr().div2(),
+                        1 => w.pbr().div3(),
+                        2 => w.pbr().div5(),
+                        _ => w.pbr().div7(),
+                    };
+                    let w = if dbr { w.dbr().double() } else { w.dbr().normal() };
+                    let w = match config.bit_order {
+                        BitOrder::MsbFirst => w.lsbfe().msb_first(),
+                        BitOrder::LsbFirst => w.lsbfe().lsb_first(),
+                    };
+                    let w = w.pcssck().scale1()
+                              .pasc().scale1()
+                              .pdt().scale1();
+                    // SAFETY: fmsz is 3..=15 (4-bit), br is 0..=15 (4-bit),
+                    // cssck/asc/dt are 4-bit fields.
+                    unsafe {
+                        w.fmsz().bits(fmsz)
+                         .br().bits(br)
+                         .cssck().bits(0)
+                         .asc().bits(0)
+                         .dt().bits(0)
+                    }
+                });
+            }
+
+            fn init(config: Config, bus_clk: u32) -> Self {
+                let spi = Self::regs();
 
                 // 1. Halt + Master mode + Enable module clocks, all PCS inactive high.
                 // PCSIS is a per-line bitmask: bit x sets the inactive state of PCSx.
@@ -240,42 +383,80 @@ macro_rules! spi_impl {
                      .rfdf().not_empty()
                 });
 
-                // 4. Configure CTAR0: 8-bit frame, MSB first, computed baud rate
-                spi.$ctar_fn(0).write(|w| {
-                    let w = match config.mode.polarity {
-                        Polarity::IdleHigh => w.cpol().idle_high(),
-                        Polarity::IdleLow => w.cpol().idle_low(),
-                    };
-                    let w = match config.mode.phase {
-                        Phase::CaptureOnSecondTransition => w.cpha().capture_following(),
-                        Phase::CaptureOnFirstTransition => w.cpha().capture_leading(),
-                    };
-                    let w = match pbr {
-                        0 => w.pbr().div2(),
-                        1 => w.pbr().div3(),
-                        2 => w.pbr().div5(),
-                        _ => w.pbr().div7(),
-                    };
-                    let w = if dbr { w.dbr().double() } else { w.dbr().normal() };
-                    let w = w.lsbfe().msb_first()
-                              .pcssck().scale1()
-                              .pasc().scale1()
-                              .pdt().scale1();
-                    // SAFETY: fmsz is 4-bit (7 fits), br is 4-bit (from calc_baud),
-                    // cssck/asc/dt are 4-bit fields; 0 fits all.
-                    unsafe {
-                        w.fmsz().bits(7) // 8-bit frame (N-1)
-                         .br().bits(br)
-                         .cssck().bits(0)
-                         .asc().bits(0)
-                         .dt().bits(0)
-                    }
-                });
+                // 4. Configure CTAR0 according to config
+                Self::write_ctar(0, &config, bus_clk);
 
                 // 5. Start transfers
                 spi.mcr().modify(|_, w| w.halt().running());
 
                 Spi { _spi: PhantomData }
+            }
+
+            /// Configure `CTAR0` or `CTAR1` (baud rate, mode, frame size, bit order).
+            ///
+            /// Halts the module at a frame boundary during the write per RM §45.4.1.
+            pub fn configure_ctar(&mut self, ctar: Ctar, config: &Config, clocks: &Clocks) {
+                let spi = Self::regs();
+                spi.mcr().modify(|_, w| w.halt().halted());
+                while spi.sr().read().txrxs().bit_is_set() {}
+                Self::write_ctar(ctar as usize, config, clocks.bus_clk().to_raw());
+                spi.mcr().modify(|_, w| w.halt().running());
+            }
+
+            /// Set the frame size (`4..=16` bits) for `CTAR0` or `CTAR1`.
+            pub fn set_frame_bits(&mut self, ctar: Ctar, bits: u8) {
+                let spi = Self::regs();
+                let fmsz = bits.clamp(4, 16) - 1;
+                spi.mcr().modify(|_, w| w.halt().halted());
+                while spi.sr().read().txrxs().bit_is_set() {}
+                spi.$ctar_fn(ctar as usize).modify(|_, w| unsafe { w.fmsz().bits(fmsz) });
+                spi.mcr().modify(|_, w| w.halt().running());
+            }
+
+            /// Read the configured frame size in bits (`4..=16`) for `CTAR0` or `CTAR1`.
+            pub fn frame_bits(&self, ctar: Ctar) -> u8 {
+                Self::regs().$ctar_fn(ctar as usize).read().fmsz().bits() + 1
+            }
+
+            /// Set bit order (`MsbFirst` or `LsbFirst`) for `CTAR0` or `CTAR1`.
+            pub fn set_bit_order(&mut self, ctar: Ctar, order: BitOrder) {
+                let spi = Self::regs();
+                spi.mcr().modify(|_, w| w.halt().halted());
+                while spi.sr().read().txrxs().bit_is_set() {}
+                spi.$ctar_fn(ctar as usize).modify(|_, w| match order {
+                    BitOrder::MsbFirst => w.lsbfe().msb_first(),
+                    BitOrder::LsbFirst => w.lsbfe().lsb_first(),
+                });
+                spi.mcr().modify(|_, w| w.halt().running());
+            }
+
+            /// Read the configured bit order for `CTAR0` or `CTAR1`.
+            pub fn bit_order(&self, ctar: Ctar) -> BitOrder {
+                if Self::regs().$ctar_fn(ctar as usize).read().lsbfe().bit_is_set() {
+                    BitOrder::LsbFirst
+                } else {
+                    BitOrder::MsbFirst
+                }
+            }
+
+            /// Transfer a single 4–16 bit frame using the specified `CTAR0`/`CTAR1` profile.
+            pub fn transfer_word(&mut self, word: u16, ctar: Ctar) -> Result<u16, Error> {
+                let spi = Self::regs();
+                Self::drop_stale_rx();
+                while spi.sr().read().tfff().is_full() {}
+                spi.sr().write(|w| w.tfff().not_full());
+                let cmd = pack_pushr_ctar(word, ctar, 0, false, false);
+                spi.$pushr_fn().write(|w| unsafe { w.bits(cmd) });
+                while spi.sr().read().rfdf().is_empty() {}
+                if spi.sr().read().rfof().is_overflow() {
+                    spi.sr().write(|w| w.rfof().overflow());
+                    spi.sr().write(|w| w.rfdf().not_empty());
+                    let _ = spi.popr().read();
+                    return Err(Error::Overrun);
+                }
+                let data = spi.popr().read().rxdata().bits() as u16;
+                spi.sr().write(|w| w.rfdf().not_empty());
+                Ok(data)
             }
 
             /// Transfer a single byte (blocking). Assumes the SPI hardware is
@@ -670,6 +851,144 @@ macro_rules! spi_impl {
             }
         }
 
+        impl SpiSlave<$Instance> {
+            fn regs() -> &'static <$PacType as core::ops::Deref>::Target {
+                unsafe { &*<$PacType>::PTR }
+            }
+
+            fn init(config: SlaveConfig) -> Self {
+                let spi = Self::regs();
+                let fmsz = config.frame_bits.clamp(4, 16) - 1;
+                spi.mcr().write(|w| {
+                    w.mstr().slave()
+                     .halt().halted()
+                     .mdis().enabled()
+                     .clr_txf().clear()
+                     .clr_rxf().clear()
+                });
+                spi.sr().write(|w| {
+                    w.tcf().complete()
+                     .eoqf().set_()
+                     .tfuf().underflow()
+                     .rfof().overflow()
+                     .tfff().not_full()
+                     .rfdf().not_empty()
+                });
+                spi.$ctar_slave_fn().write(|w| {
+                    let w = w
+                        .cpol()
+                        .bit(matches!(config.mode.polarity, Polarity::IdleHigh))
+                        .cpha()
+                        .bit(matches!(config.mode.phase, Phase::CaptureOnSecondTransition));
+                    unsafe { w.fmsz().bits(fmsz) }
+                });
+                spi.mcr().modify(|_, w| w.halt().running());
+                SpiSlave { _spi: PhantomData }
+            }
+
+            /// Queue a 4–16 bit word into `PUSHR_SLAVE` for the next master clock burst.
+            pub fn try_write(&mut self, word: u16) -> nb::Result<(), Error> {
+                let spi = Self::regs();
+                if spi.sr().read().tfff().is_full() {
+                    return Err(nb::Error::WouldBlock);
+                }
+                spi.sr().write(|w| w.tfff().not_full());
+                spi.$pushr_slave_fn().write(|w| unsafe { w.txdata().bits(word as u32) });
+                Ok(())
+            }
+
+            /// Read a received 4–16 bit word from `POPR`, returning `WouldBlock` if empty.
+            pub fn try_read(&mut self) -> nb::Result<u16, Error> {
+                let spi = Self::regs();
+                if spi.sr().read().rfdf().is_empty() {
+                    return Err(nb::Error::WouldBlock);
+                }
+                if spi.sr().read().rfof().is_overflow() {
+                    spi.sr().write(|w| w.rfof().overflow().rfdf().not_empty());
+                    let _ = spi.popr().read();
+                    return Err(nb::Error::Other(Error::Overrun));
+                }
+                let data = spi.popr().read().rxdata().bits() as u16;
+                spi.sr().write(|w| w.rfdf().not_empty());
+                Ok(data)
+            }
+
+            /// Number of entries currently queued in the TX FIFO (`SR[TXCTR]`).
+            pub fn tx_fifo_count(&self) -> u8 {
+                Self::regs().sr().read().txctr().bits()
+            }
+
+            /// Number of entries currently waiting in the RX FIFO (`SR[RXCTR]`).
+            pub fn rx_fifo_count(&self) -> u8 {
+                Self::regs().sr().read().rxctr().bits()
+            }
+
+            /// Read the configured slave frame size (`CTAR0_SLAVE[FMSZ] + 1`).
+            pub fn frame_bits(&self) -> u8 {
+                Self::regs().$ctar_slave_fn().read().fmsz().bits() + 1
+            }
+
+            /// Flush both TX and RX FIFOs.
+            pub fn flush_fifos(&mut self) {
+                Self::regs().mcr().modify(|_, w| w.clr_txf().clear().clr_rxf().clear());
+            }
+
+            /// Clear all w1c status flags.
+            pub fn clear_status(&mut self) {
+                Self::regs().sr().write(|w| {
+                    w.tcf().complete().eoqf().set_().tfuf().underflow()
+                     .rfof().overflow().tfff().not_full().rfdf().not_empty()
+                });
+            }
+
+            /// `PUSHR_SLAVE` address for TX DMA (`SPI_BASE + 0x34`).
+            pub fn tx_dma_addr() -> u32 {
+                <$PacType>::PTR as u32 + 0x34
+            }
+
+            /// `POPR` address for RX DMA (`SPI_BASE + 0x38`).
+            pub fn rx_dma_addr() -> u32 {
+                <$PacType>::PTR as u32 + 0x38
+            }
+
+            /// Enable TX FIFO Fill DMA requests (`RSER[TFFF_RE=1, TFFF_DIRS=1]`).
+            pub fn enable_dma_tx(&mut self) {
+                Self::regs().rser().modify(|_, w| w.tfff_re().enabled().tfff_dirs().dma());
+            }
+
+            /// Enable RX FIFO Drain DMA requests (`RSER[RFDF_RE=1, RFDF_DIRS=1]`).
+            pub fn enable_dma_rx(&mut self) {
+                Self::regs().rser().modify(|_, w| w.rfdf_re().enabled().rfdf_dirs().dma());
+            }
+
+            /// Disable all SPI DMA and interrupt requests.
+            pub fn disable_dma_requests(&mut self) {
+                Self::regs().rser().write(|w| w);
+            }
+
+            /// Release the SPI peripheral, halting and disabling the module.
+            pub unsafe fn release(self) -> $PacType {
+                Self::regs().mcr().modify(|_, w| w.halt().halted().mdis().disabled());
+                <$PacType>::steal()
+            }
+        }
+
+        impl<SCK: $SckPin, MOSI: $MosiPin, MISO: $MisoPin> SpiSlaveExt<SCK, MOSI, MISO> for $PacType {
+            type Instance = $Instance;
+
+            fn spi_slave(
+                self,
+                _sck: SCK,
+                _mosi: MOSI,
+                _miso: MISO,
+                config: SlaveConfig,
+                sim: &pac::Sim,
+            ) -> SpiSlave<$Instance> {
+                sim.scgc6().modify(|_, w| w.$scgc_field().enabled());
+                SpiSlave::<$Instance>::init(config)
+            }
+        }
+
         impl<SCK: $SckPin, MOSI: $MosiPin, MISO: $MisoPin> SpiExt<SCK, MOSI, MISO> for $PacType {
             type Instance = $Instance;
 
@@ -690,13 +1009,13 @@ macro_rules! spi_impl {
 }
 
 // Both variants have SPI0
-spi_impl!(pac::Spi0, Spi0, spi0_ctar, spi0_pushr, spi0,
+spi_impl!(pac::Spi0, Spi0, spi0_ctar, spi0_ctar_slave, spi0_pushr, spi0_pushr_slave, spi0,
           Spi0SckPin, Spi0MosiPin, Spi0MisoPin,
           crate::dma::DmaSource::SPI0_TX, crate::dma::DmaSource::SPI0_RX);
 
 // Only mk20d7 has SPI1
 #[cfg(feature = "mk20d7")]
-spi_impl!(pac::Spi1, Spi1, spi1_ctar, spi1_pushr, spi1,
+spi_impl!(pac::Spi1, Spi1, spi1_ctar, spi1_ctar_slave, spi1_pushr, spi1_pushr_slave, spi1,
           Spi1SckPin, Spi1MosiPin, Spi1MisoPin,
           crate::dma::DmaSource::SPI1_TX, crate::dma::DmaSource::SPI1_RX);
 

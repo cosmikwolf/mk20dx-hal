@@ -122,6 +122,45 @@ impl<const PORT: char, const N: u8, MODE> Pin<PORT, N, MODE> {
         });
         Pin { _mode: PhantomData }
     }
+
+    /// Clear this pin's interrupt/DMA status flag (`PCR[ISF] = 1`, w1c).
+    pub fn clear_interrupt_flag(&mut self) {
+        self.port().pcr(N as usize).modify(|_, w| w.isf()._1());
+    }
+
+    /// Configure this pin to trigger a PORT eDMA request (`PCR[IRQC]`, DMAMUX slots 49–53).
+    pub fn set_dma_trigger(&mut self, edge: DmaEdge) {
+        self.port()
+            .pcr(N as usize)
+            .modify(|_, w| unsafe { w.irqc().bits(edge as u8).isf()._1() });
+    }
+
+    /// Return the DMAMUX request source for this pin's port (`PORT_A`..`PORT_E`, slots 49–53).
+    pub const fn dma_source(&self) -> crate::dma::DmaSource {
+        match PORT {
+            'A' => crate::dma::DmaSource::PORT_A,
+            'B' => crate::dma::DmaSource::PORT_B,
+            'C' => crate::dma::DmaSource::PORT_C,
+            'D' => crate::dma::DmaSource::PORT_D,
+            'E' => crate::dma::DmaSource::PORT_E,
+            _ => panic!("Invalid GPIO port"),
+        }
+    }
+}
+
+/// Pin edge trigger mode for PORT eDMA requests (`PORTx_PCRn[IRQC]`, RM §11.4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[repr(u8)]
+pub enum DmaEdge {
+    /// DMA request disabled (`IRQC = 0b0000`).
+    Disabled = 0b0000,
+    /// DMA request on rising edge (`IRQC = 0b0001`).
+    Rising = 0b0001,
+    /// DMA request on falling edge (`IRQC = 0b0010`).
+    Falling = 0b0010,
+    /// DMA request on either rising or falling edge (`IRQC = 0b0011`).
+    Either = 0b0011,
 }
 
 // ----- embedded-hal trait implementations -----

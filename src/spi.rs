@@ -607,6 +607,65 @@ macro_rules! spi_impl {
                 crate::dma::DmaReadTransfer { tx_channel: tx_ch, rx_channel: rx_ch }
             }
 
+            /// Start a full-duplex dual-channel DMA transfer (`write` → `PUSHR`, `POPR` → `read`).
+            ///
+            /// `read` and `write` must have the same length (`<= 32767`).
+            /// Call [`DmaReadTransfer::wait()`](crate::dma::DmaReadTransfer::wait) (or
+            /// `wait_async().await` with `feature = "async"`), then
+            /// [`disable_dma_requests()`](Self::disable_dma_requests) and [`flush_fifos()`](Self::flush_fifos).
+            pub fn transfer_dma<'a, const TX_CH: u8, const RX_CH: u8>(
+                &'a mut self,
+                read: &'a mut [u8],
+                write: &'a [u8],
+                tx_ch: &'a mut crate::dma::DmaChannel<TX_CH>,
+                rx_ch: &'a mut crate::dma::DmaChannel<RX_CH>,
+            ) -> crate::dma::DmaReadTransfer<'a, TX_CH, RX_CH> {
+                assert_eq!(read.len(), write.len(), "SPI full-duplex DMA requires equal lengths");
+                assert!(read.len() <= 32767, "transfer_dma buffer exceeds DMA major loop count");
+                let spi = Self::regs();
+                let count = read.len() as u16;
+
+                self.set_rx_fifo(true);
+                self.flush_fifos();
+                self.clear_status();
+
+                unsafe {
+                    tx_ch.configure_peripheral_write(
+                        write.as_ptr(),
+                        Self::tx_dma_addr(),
+                        crate::dma::TransferSize::Bits8,
+                        count,
+                    );
+                    rx_ch.configure_peripheral_read(
+                        Self::rx_dma_addr(),
+                        read.as_mut_ptr(),
+                        crate::dma::TransferSize::Bits8,
+                        count,
+                    );
+                }
+                tx_ch.set_source($tx_source);
+                rx_ch.set_source($rx_source);
+
+                spi.rser().write(|w| {
+                    w.tfff_re()
+                        .enabled()
+                        .tfff_dirs()
+                        .dma()
+                        .rfdf_re()
+                        .enabled()
+                        .rfdf_dirs()
+                        .dma()
+                });
+
+                rx_ch.enable_request();
+                tx_ch.enable_request();
+
+                crate::dma::DmaReadTransfer {
+                    tx_channel: tx_ch,
+                    rx_channel: rx_ch,
+                }
+            }
+
             /// Release the SPI peripheral, returning the PAC type.
             ///
             /// Halts transfers and disables the module before releasing.
@@ -816,6 +875,55 @@ mod async_impl {
                     let data = spi.popr().read().rxdata().bits() as u8;
                     spi.sr().write(|w| w.rfdf().not_empty());
                     Ok(data)
+                }
+
+                /// Asynchronously write `buf` over SPI using eDMA (`DMA_CH{CH}` IRQ).
+                pub async fn write_dma_async<const CH: u8>(
+                    &mut self,
+                    buf: &[u8],
+                    ch: &mut crate::dma::DmaChannel<CH>,
+                ) -> Result<(), crate::dma::DmaError> {
+                    if buf.is_empty() {
+                        return Ok(());
+                    }
+                    let res = self.write_dma(buf, ch).wait_async().await.map(|_| ());
+                    self.disable_dma_requests();
+                    self.wait_tx_complete();
+                    res
+                }
+
+                /// Asynchronously read `buf` over SPI using dual-channel eDMA (`DMA_CH{RX_CH}` IRQ).
+                pub async fn read_dma_async<const TX_CH: u8, const RX_CH: u8>(
+                    &mut self,
+                    buf: &mut [u8],
+                    tx_ch: &mut crate::dma::DmaChannel<TX_CH>,
+                    rx_ch: &mut crate::dma::DmaChannel<RX_CH>,
+                ) -> Result<(), crate::dma::DmaError> {
+                    if buf.is_empty() {
+                        return Ok(());
+                    }
+                    let dummy = pack_pushr(0x00, 0, false, false);
+                    let res = self.read_dma(buf, tx_ch, rx_ch, &dummy).wait_async().await;
+                    self.disable_dma_requests();
+                    self.flush_fifos();
+                    res
+                }
+
+                /// Asynchronously perform a full-duplex SPI transfer using dual-channel eDMA.
+                pub async fn transfer_dma_async<const TX_CH: u8, const RX_CH: u8>(
+                    &mut self,
+                    read: &mut [u8],
+                    write: &[u8],
+                    tx_ch: &mut crate::dma::DmaChannel<TX_CH>,
+                    rx_ch: &mut crate::dma::DmaChannel<RX_CH>,
+                ) -> Result<(), crate::dma::DmaError> {
+                    if read.is_empty() {
+                        return Ok(());
+                    }
+                    let res = self.transfer_dma(read, write, tx_ch, rx_ch).wait_async().await;
+                    self.disable_dma_requests();
+                    self.flush_fifos();
+                    res
                 }
             }
 

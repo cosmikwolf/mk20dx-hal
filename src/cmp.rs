@@ -86,6 +86,18 @@ pub enum Hysteresis {
     Level3,
 }
 
+/// Edge selection for comparator DMA / interrupt events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum CmpEdge {
+    /// Trigger on a rising edge (`CFR`).
+    Rising,
+    /// Trigger on a falling edge (`CFF`).
+    Falling,
+    /// Trigger on either a rising or falling edge (`CFR | CFF`).
+    Both,
+}
+
 // ----- Instance Markers -----
 
 /// Marker type for CMP0.
@@ -155,7 +167,7 @@ macro_rules! scr_safe_write {
 // ----- Per-instance macro -----
 
 macro_rules! cmp_impl {
-    ($PacType:ty, $Instance:ty) => {
+    ($PacType:ty, $Instance:ty, $dma_source:expr) => {
         impl Cmp<$Instance> {
             fn regs() -> &'static <$PacType as core::ops::Deref>::Target {
                 unsafe { &*<$PacType>::PTR }
@@ -302,6 +314,30 @@ macro_rules! cmp_impl {
             pub fn disable_interrupts(&mut self) {
                 scr_safe_write!(Self::regs(), |val| val & !(1 << 3) & !(1 << 4));
             }
+
+            /// Return the DMAMUX request source for this comparator (`CMP0`/`CMP1`/`CMP2`).
+            pub fn dma_source() -> crate::dma::DmaSource {
+                $dma_source
+            }
+
+            /// Enable DMA requests on comparator edge events (`SCR[DMAEN] = 1`) along with
+            /// the corresponding edge enable bit(s) (`IER`/`IEF`) required by RM §32.3.4.
+            pub fn enable_dma(&mut self, edge: CmpEdge) {
+                let cmp = Self::regs();
+                let edge_bits: u8 = match edge {
+                    CmpEdge::Rising => 1 << 4,
+                    CmpEdge::Falling => 1 << 3,
+                    CmpEdge::Both => (1 << 3) | (1 << 4),
+                };
+                // Clear latched CFF/CFR (bits 1..2) while enabling DMAEN (bit 6) + edge(s)
+                cmp.scr()
+                    .write(|w| unsafe { w.bits((1 << 6) | edge_bits | (1 << 1) | (1 << 2)) });
+            }
+
+            /// Disable DMA requests (`SCR[DMAEN] = 0`, `IER = 0`, `IEF = 0`) using a w1c-safe write.
+            pub fn disable_dma(&mut self) {
+                scr_safe_write!(Self::regs(), |val| val & !((1 << 6) | (1 << 4) | (1 << 3)));
+            }
         }
 
         impl CmpExt for $PacType {
@@ -317,9 +353,9 @@ macro_rules! cmp_impl {
 }
 
 // Both variants have CMP0 and CMP1
-cmp_impl!(pac::Cmp0, Cmp0);
-cmp_impl!(pac::Cmp1, Cmp1);
+cmp_impl!(pac::Cmp0, Cmp0, crate::dma::DmaSource::CMP0);
+cmp_impl!(pac::Cmp1, Cmp1, crate::dma::DmaSource::CMP1);
 
 // Only mk20d7 has CMP2
 #[cfg(feature = "mk20d7")]
-cmp_impl!(pac::Cmp2, Cmp2);
+cmp_impl!(pac::Cmp2, Cmp2, crate::dma::DmaSource::CMP2);

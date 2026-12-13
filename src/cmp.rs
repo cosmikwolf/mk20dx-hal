@@ -75,6 +75,7 @@ pub enum CmpDacVref {
 
 /// Comparator hysteresis level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Hysteresis {
     /// No hysteresis.
     Level0,
@@ -84,6 +85,18 @@ pub enum Hysteresis {
     Level2,
     /// Level 3 hysteresis (maximum).
     Level3,
+}
+
+/// Edge selection for comparator interrupt / async waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum CmpEdge {
+    /// Wait for a rising edge (`CFR`).
+    Rising,
+    /// Wait for a falling edge (`CFF`).
+    Falling,
+    /// Wait for either a rising or falling edge (`CFR | CFF`).
+    Both,
 }
 
 // ----- Instance Markers -----
@@ -302,6 +315,47 @@ macro_rules! cmp_impl {
             pub fn disable_interrupts(&mut self) {
                 scr_safe_write!(Self::regs(), |val| val & !(1 << 3) & !(1 << 4));
             }
+
+            /// Configure the digital glitch filter (`CR0[FILTER_CNT]` and `FPR[FILT_PER]`).
+            ///
+            /// - `samples`: consecutive matching samples required (`0..=7`; `0` disables the filter).
+            /// - `period`: bus-clock divider for internal filter sampling (`0..=255`; `0` disables
+            ///   the internal filter clock unless external `SE` sampling is enabled).
+            pub fn set_filter(&mut self, samples: u8, period: u8) {
+                let cmp = Self::regs();
+                cmp.fpr()
+                    .write(|w| unsafe { w.filt_per().bits(period) });
+                cmp.cr0()
+                    .modify(|_, w| unsafe { w.filter_cnt().bits(samples.min(7)) });
+            }
+
+            /// Enable or disable external windowing mode (`CR1[WE]`).
+            ///
+            /// When enabled, the comparator output is only sampled while the
+            /// external window signal (e.g., PDB Pulse-Out) is high.
+            pub fn set_window_mode(&mut self, enabled: bool) {
+                Self::regs().cr1().modify(|_, w| w.we().bit(enabled));
+            }
+
+            /// Enable or disable external sample-clock mode (`CR1[SE]`).
+            pub fn set_sample_mode(&mut self, enabled: bool) {
+                Self::regs().cr1().modify(|_, w| w.se().bit(enabled));
+            }
+
+            /// Enable or disable routing `COUT` to the external comparator output pin (`CR1[OPE]`).
+            pub fn set_output_pin_enable(&mut self, enabled: bool) {
+                Self::regs().cr1().modify(|_, w| w.ope().bit(enabled));
+            }
+
+            /// Select unfiltered (`true`, `COUTA`) vs filtered (`false`, `COUT`) output (`CR1[COS]`).
+            pub fn set_unfiltered_output(&mut self, unfiltered: bool) {
+                Self::regs().cr1().modify(|_, w| w.cos().bit(unfiltered));
+            }
+
+            /// Enable high-speed mode (`true`, `CR1[PMODE] = 1`) vs low-speed mode (`false`).
+            pub fn set_high_speed(&mut self, high_speed: bool) {
+                Self::regs().cr1().modify(|_, w| w.pmode().bit(high_speed));
+            }
         }
 
         impl CmpExt for $PacType {
@@ -323,3 +377,105 @@ cmp_impl!(pac::Cmp1, Cmp1);
 // Only mk20d7 has CMP2
 #[cfg(feature = "mk20d7")]
 cmp_impl!(pac::Cmp2, Cmp2);
+
+// ----- Async edge waits -----
+
+#[cfg(feature = "async")]
+mod async_cmp {
+    use super::*;
+    use core::future::poll_fn;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::task::Poll;
+    use embassy_sync::waitqueue::AtomicWaker;
+
+    static CMP0_WAKER: AtomicWaker = AtomicWaker::new();
+    static CMP0_FIRED: AtomicBool = AtomicBool::new(false);
+    static CMP1_WAKER: AtomicWaker = AtomicWaker::new();
+    static CMP1_FIRED: AtomicBool = AtomicBool::new(false);
+    #[cfg(feature = "mk20d7")]
+    static CMP2_WAKER: AtomicWaker = AtomicWaker::new();
+    #[cfg(feature = "mk20d7")]
+    static CMP2_FIRED: AtomicBool = AtomicBool::new(false);
+
+    macro_rules! cmp_isr {
+        ($fn_name:ident, $PacType:ty, $waker:ident, $fired:ident, $doc:literal) => {
+            #[doc = $doc]
+            pub fn $fn_name() {
+                let cmp = unsafe { &*<$PacType>::PTR };
+                let scr = cmp.scr().read();
+                let dmaen = if scr.dmaen().is_1() { 1u8 << 6 } else { 0 };
+                // Clear CFF (bit 1) + CFR (bit 2), disable IEF (bit 3) + IER (bit 4), preserve DMAEN
+                cmp.scr()
+                    .write(|w| unsafe { w.bits(dmaen | (1 << 1) | (1 << 2)) });
+                $fired.store(true, Ordering::Release);
+                $waker.wake();
+            }
+        };
+    }
+
+    cmp_isr!(
+        on_cmp0_interrupt,
+        pac::Cmp0,
+        CMP0_WAKER,
+        CMP0_FIRED,
+        "Interrupt handler helper for `pac::Interrupt::CMP0`."
+    );
+    cmp_isr!(
+        on_cmp1_interrupt,
+        pac::Cmp1,
+        CMP1_WAKER,
+        CMP1_FIRED,
+        "Interrupt handler helper for `pac::Interrupt::CMP1`."
+    );
+    #[cfg(feature = "mk20d7")]
+    cmp_isr!(
+        on_cmp2_interrupt,
+        pac::Cmp2,
+        CMP2_WAKER,
+        CMP2_FIRED,
+        "Interrupt handler helper for `pac::Interrupt::CMP2` (`mk20d7` only)."
+    );
+
+    macro_rules! cmp_async_impl {
+        ($Instance:ty, $waker:ident, $fired:ident) => {
+            impl Cmp<$Instance> {
+                /// Asynchronously wait for the requested comparator output edge.
+                ///
+                /// Clears any previously latched edge flags, enables the matching
+                /// interrupt(s), awaits the `CMPx` interrupt, and returns the
+                /// comparator output state after the edge.
+                pub async fn wait_edge(&mut self, edge: CmpEdge) -> bool {
+                    $fired.store(false, Ordering::Release);
+                    self.clear_flags();
+                    match edge {
+                        CmpEdge::Rising => self.enable_rising_interrupt(),
+                        CmpEdge::Falling => self.enable_falling_interrupt(),
+                        CmpEdge::Both => {
+                            self.enable_rising_interrupt();
+                            self.enable_falling_interrupt();
+                        }
+                    }
+                    poll_fn(|cx| {
+                        $waker.register(cx.waker());
+                        if $fired.swap(false, Ordering::AcqRel) {
+                            Poll::Ready(self.output())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await
+                }
+            }
+        };
+    }
+
+    cmp_async_impl!(Cmp0, CMP0_WAKER, CMP0_FIRED);
+    cmp_async_impl!(Cmp1, CMP1_WAKER, CMP1_FIRED);
+    #[cfg(feature = "mk20d7")]
+    cmp_async_impl!(Cmp2, CMP2_WAKER, CMP2_FIRED);
+}
+
+#[cfg(feature = "async")]
+pub use async_cmp::{on_cmp0_interrupt, on_cmp1_interrupt};
+#[cfg(all(feature = "async", feature = "mk20d7"))]
+pub use async_cmp::on_cmp2_interrupt;

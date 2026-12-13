@@ -14,8 +14,35 @@ pub struct Adc1;
 
 // ----- Configuration Enums -----
 
+/// Well-known MK20 ADC channel numbers (`SC1n[ADCH]`, RM §3.7.1.3.1).
+pub mod channel {
+    /// Differential pair 0 (`ADC0_DP0` - `ADC0_DM0`), or single-ended `ADC0_DP0`.
+    pub const DAD0: u8 = 0;
+    /// Differential pair 1 (`ADCx_DP1` - `ADCx_DM1`), or single-ended `ADCx_DP1`.
+    pub const DAD1: u8 = 1;
+    /// Differential pair 2 (`ADCx_DP2` - `ADCx_DM2`), or single-ended `ADCx_DP2`.
+    pub const DAD2: u8 = 2;
+    /// Differential pair 3 (`ADC0_DP3` - `ADC0_DM3`), or single-ended `ADC0_DP3`.
+    pub const DAD3: u8 = 3;
+    /// Single-ended `ADC0_DM0` (onboard ambient light sensor on FRDM-K20D50M).
+    pub const DM0: u8 = 19;
+    /// Single-ended `ADC0_DM3`.
+    pub const DM3: u8 = 21;
+    /// Internal 1.2 V `VREF_OUT` reference (enable VREF module first).
+    pub const VREF_OUT: u8 = 22;
+    /// Internal temperature sensor (single-ended or differential).
+    pub const TEMP_SENSOR: u8 = 26;
+    /// Internal ~1.0 V bandgap reference (enable `PMC::set_bandgap_buffer(true)` first).
+    pub const BANDGAP: u8 = 27;
+    /// `VREFSH` high reference (single-ended), or `-VREFSH` in differential mode.
+    pub const VREFSH: u8 = 29;
+    /// `VREFSL` low reference (single-ended).
+    pub const VREFSL: u8 = 30;
+}
+
 /// ADC conversion resolution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Resolution {
     /// 8-bit conversion (9-bit in differential mode).
     Bits8,
@@ -29,6 +56,7 @@ pub enum Resolution {
 
 /// Hardware averaging configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Averaging {
     /// Hardware averaging disabled.
     Disabled,
@@ -40,6 +68,45 @@ pub enum Averaging {
     Avg16,
     /// Average 32 samples.
     Avg32,
+}
+
+/// ADC channel multiplexer bank (`CFG2[MUXSEL]`) for channels 4–7.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum ChannelBank {
+    /// ADxxA channels (`MUXSEL = 0`, default).
+    A,
+    /// ADxxB channels (`MUXSEL = 1`).
+    B,
+}
+
+/// ADC voltage reference pair (`SC2[REFSEL]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum VoltageRef {
+    /// Default reference pair (`VREFH` / `VREFL`).
+    Default,
+    /// Alternate reference pair (`VALTH` / `VALTL`, typically `VREF_OUT` / `VSSA`).
+    Alternate,
+}
+
+/// ADC hardware compare mode (`SC2[ACFE, ACFGT, ACREN]`, `CV1`, `CV2`, RM Table 31-4).
+///
+/// When enabled, conversions only complete (set `COCO` and fire interrupts/DMA)
+/// if the result satisfies the compare condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum CompareMode {
+    /// Hardware compare disabled (every conversion completes).
+    Disabled,
+    /// Complete only when `result < threshold`.
+    LessThan(u16),
+    /// Complete only when `result >= threshold`.
+    GreaterOrEqual(u16),
+    /// Complete only when `low <= result <= high` (inclusive range).
+    InsideRange { low: u16, high: u16 },
+    /// Complete only when `result < low || result > high` (exclusive outside range).
+    OutsideRange { low: u16, high: u16 },
 }
 
 // ----- Error -----
@@ -244,8 +311,9 @@ macro_rules! adc_impl {
             /// Blocks until the conversion is complete. This assumes the ADC
             /// hardware is functioning correctly — there is no timeout.
             ///
-            /// Channel numbers are hardware-specific (0-23 for external pins,
-            /// 26=temp sensor, 27=bandgap, 29=VREFSH, 30=VREFSL).
+            /// Channel numbers are hardware-specific (see [`channel`] constants:
+            /// 0-23 for external/internal inputs, 22=VREF_OUT, 26=temp sensor,
+            /// 27=bandgap, 29=VREFSH, 30=VREFSL).
             pub fn read(&mut self, channel: u8) -> u16 {
                 let adc = Self::regs();
 
@@ -259,6 +327,122 @@ macro_rules! adc_impl {
 
                 // Read result
                 adc.r(0).read().d().bits()
+            }
+
+            /// Perform a single-shot differential ADC conversion (`SC1A[DIFF = 1]`).
+            ///
+            /// Returns the signed two's-complement result (9-, 11-, 13-, or 16-bit
+            /// sign-extended to `i16` by hardware per RM §31.4.4.1).
+            ///
+            /// Valid differential channels on MK20DX128/256: [`channel::DAD0`],
+            /// [`channel::DAD3`], [`channel::TEMP_SENSOR`], [`channel::BANDGAP`],
+            /// and [`channel::VREFSH`].
+            pub fn read_differential(&mut self, channel: u8) -> i16 {
+                let adc = Self::regs();
+                adc.sc1(0).write(|w| unsafe {
+                    w.diff()._1().adch().bits(channel & 0x1F)
+                });
+                while adc.sc1(0).read().coco().is_0() {}
+                adc.r(0).read().d().bits() as i16
+            }
+
+            /// Select channel bank A or B (`CFG2[MUXSEL]`) for channels 4–7.
+            pub fn set_channel_bank(&mut self, bank: ChannelBank) {
+                Self::regs().cfg2().modify(|_, w| match bank {
+                    ChannelBank::A => w.muxsel()._0(),
+                    ChannelBank::B => w.muxsel()._1(),
+                });
+            }
+
+            /// Select the voltage reference pair (`SC2[REFSEL]`).
+            pub fn set_voltage_ref(&mut self, vref: VoltageRef) {
+                Self::regs().sc2().modify(|_, w| match vref {
+                    VoltageRef::Default => w.refsel().default(),
+                    VoltageRef::Alternate => w.refsel().alternate(),
+                });
+            }
+
+            /// Configure hardware compare (`SC2[ACFE, ACFGT, ACREN]`, `CV1`, `CV2`).
+            pub fn set_compare(&mut self, mode: CompareMode) {
+                let adc = Self::regs();
+                match mode {
+                    CompareMode::Disabled => {
+                        adc.sc2().modify(|_, w| w.acfe()._0().acren()._0().acfgt()._0());
+                    }
+                    CompareMode::LessThan(thresh) => {
+                        adc.cv1().write(|w| unsafe { w.cv().bits(thresh) });
+                        adc.sc2().modify(|_, w| w.acfe()._1().acren()._0().acfgt()._0());
+                    }
+                    CompareMode::GreaterOrEqual(thresh) => {
+                        adc.cv1().write(|w| unsafe { w.cv().bits(thresh) });
+                        adc.sc2().modify(|_, w| w.acfe()._1().acren()._0().acfgt()._1());
+                    }
+                    CompareMode::InsideRange { low, high } => {
+                        // RM Table 31-4: ACREN=1, ACFGT=1, CV1 <= CV2 => CV1 <= val <= CV2
+                        let (lo, hi) = if low <= high { (low, high) } else { (high, low) };
+                        adc.cv1().write(|w| unsafe { w.cv().bits(lo) });
+                        adc.cv2().write(|w| unsafe { w.cv().bits(hi) });
+                        adc.sc2().modify(|_, w| w.acfe()._1().acren()._1().acfgt()._1());
+                    }
+                    CompareMode::OutsideRange { low, high } => {
+                        // RM Table 31-4: ACREN=1, ACFGT=0, CV1 <= CV2 => val < CV1 || val > CV2
+                        let (lo, hi) = if low <= high { (low, high) } else { (high, low) };
+                        adc.cv1().write(|w| unsafe { w.cv().bits(lo) });
+                        adc.cv2().write(|w| unsafe { w.cv().bits(hi) });
+                        adc.sc2().modify(|_, w| w.acfe()._1().acren()._1().acfgt()._0());
+                    }
+                }
+            }
+
+            /// Start a non-blocking single-shot conversion on `SC1A`.
+            pub fn start_conversion(&mut self, channel: u8, differential: bool, enable_irq: bool) {
+                Self::regs().sc1(0).write(|w| unsafe {
+                    w.diff()
+                        .bit(differential)
+                        .aien()
+                        .bit(enable_irq)
+                        .adch()
+                        .bits(channel & 0x1F)
+                });
+            }
+
+            /// Returns `true` if a conversion on `SC1A` has completed (`SC1A[COCO]`).
+            pub fn is_complete(&self) -> bool {
+                Self::regs().sc1(0).read().coco().is_1()
+            }
+
+            /// Read the raw result register `RA` (`R[0]`), clearing `COCO`.
+            pub fn read_result_raw(&self) -> u16 {
+                Self::regs().r(0).read().d().bits()
+            }
+
+            /// Convenience helper to read the internal temperature sensor (`channel::TEMP_SENSOR`).
+            pub fn read_temp_sensor(&mut self) -> u16 {
+                self.read(channel::TEMP_SENSOR)
+            }
+
+            /// Convenience helper to read the internal ~1.0 V bandgap (`channel::BANDGAP`).
+            ///
+            /// Enable the PMC bandgap buffer first (`pmc.set_bandgap_buffer(true)`).
+            pub fn read_bandgap(&mut self) -> u16 {
+                self.read(channel::BANDGAP)
+            }
+
+            /// Convenience helper to read the internal 1.2 V `VREF_OUT` (`channel::VREF_OUT`).
+            ///
+            /// Enable the VREF module first (`vref.enable(VrefConfig::default())`).
+            pub fn read_vref_out(&mut self) -> u16 {
+                self.read(channel::VREF_OUT)
+            }
+
+            /// Convenience helper to read `VREFSH` (`channel::VREFSH`, full-scale reference).
+            pub fn read_vrefsh(&mut self) -> u16 {
+                self.read(channel::VREFSH)
+            }
+
+            /// Convenience helper to read `VREFSL` (`channel::VREFSL`, zero reference).
+            pub fn read_vrefsl(&mut self) -> u16 {
+                self.read(channel::VREFSL)
             }
 
             /// Release the ADC peripheral, returning the PAC type.
@@ -814,3 +998,104 @@ macro_rules! adc_scan_impl {
 adc_scan_impl!(pac::Adc0, Adc0, crate::dma::DmaSource::ADC0, 0);
 #[cfg(feature = "mk20d7")]
 adc_scan_impl!(pac::Adc1, Adc1, crate::dma::DmaSource::ADC1, 1);
+
+// ----- Async single-shot conversions -----
+
+#[cfg(feature = "async")]
+mod async_adc {
+    use super::*;
+    use core::future::poll_fn;
+    use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+    use core::task::Poll;
+    use embassy_sync::waitqueue::AtomicWaker;
+
+    static ADC0_WAKER: AtomicWaker = AtomicWaker::new();
+    static ADC0_DONE: AtomicBool = AtomicBool::new(false);
+    static ADC0_RESULT: AtomicU16 = AtomicU16::new(0);
+
+    /// Interrupt handler helper for `pac::Interrupt::ADC0`.
+    ///
+    /// Reads `RA` (clearing `COCO`), stores the conversion result, disables
+    /// further conversions on `SC1A`, and wakes any awaiting task.
+    pub fn on_adc0_interrupt() {
+        let adc = unsafe { &*pac::Adc0::PTR };
+        if adc.sc1(0).read().coco().is_1() {
+            let val = adc.r(0).read().d().bits();
+            adc.sc1(0).write(|w| w.adch()._11111());
+            ADC0_RESULT.store(val, Ordering::Release);
+            ADC0_DONE.store(true, Ordering::Release);
+            ADC0_WAKER.wake();
+        }
+    }
+
+    #[cfg(feature = "mk20d7")]
+    static ADC1_WAKER: AtomicWaker = AtomicWaker::new();
+    #[cfg(feature = "mk20d7")]
+    static ADC1_DONE: AtomicBool = AtomicBool::new(false);
+    #[cfg(feature = "mk20d7")]
+    static ADC1_RESULT: AtomicU16 = AtomicU16::new(0);
+
+    /// Interrupt handler helper for `pac::Interrupt::ADC1` (`mk20d7` only).
+    #[cfg(feature = "mk20d7")]
+    pub fn on_adc1_interrupt() {
+        let adc = unsafe { &*pac::Adc1::PTR };
+        if adc.sc1(0).read().coco().is_1() {
+            let val = adc.r(0).read().d().bits();
+            adc.sc1(0).write(|w| w.adch()._11111());
+            ADC1_RESULT.store(val, Ordering::Release);
+            ADC1_DONE.store(true, Ordering::Release);
+            ADC1_WAKER.wake();
+        }
+    }
+
+    macro_rules! adc_async_impl {
+        ($Instance:ty, $waker:ident, $done:ident, $result:ident) => {
+            impl Adc<$Instance> {
+                /// Perform an interrupt-driven async single-ended ADC conversion.
+                ///
+                /// Requires the corresponding `ADC0`/`ADC1` NVIC interrupt to be
+                /// unmasked and wired to [`on_adc0_interrupt`] / `on_adc1_interrupt`.
+                pub async fn read_async(&mut self, channel: u8) -> u16 {
+                    $done.store(false, Ordering::Release);
+                    self.start_conversion(channel, false, true);
+                    poll_fn(|cx| {
+                        $waker.register(cx.waker());
+                        if $done.swap(false, Ordering::AcqRel) {
+                            Poll::Ready($result.load(Ordering::Acquire))
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await
+                }
+
+                /// Perform an interrupt-driven async differential ADC conversion.
+                ///
+                /// Requires the corresponding `ADC0`/`ADC1` NVIC interrupt to be
+                /// unmasked and wired to [`on_adc0_interrupt`] / `on_adc1_interrupt`.
+                pub async fn read_differential_async(&mut self, channel: u8) -> i16 {
+                    $done.store(false, Ordering::Release);
+                    self.start_conversion(channel, true, true);
+                    poll_fn(|cx| {
+                        $waker.register(cx.waker());
+                        if $done.swap(false, Ordering::AcqRel) {
+                            Poll::Ready($result.load(Ordering::Acquire) as i16)
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await
+                }
+            }
+        };
+    }
+
+    adc_async_impl!(Adc0, ADC0_WAKER, ADC0_DONE, ADC0_RESULT);
+    #[cfg(feature = "mk20d7")]
+    adc_async_impl!(Adc1, ADC1_WAKER, ADC1_DONE, ADC1_RESULT);
+}
+
+#[cfg(feature = "async")]
+pub use async_adc::on_adc0_interrupt;
+#[cfg(all(feature = "async", feature = "mk20d7"))]
+pub use async_adc::on_adc1_interrupt;

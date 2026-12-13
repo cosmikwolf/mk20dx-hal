@@ -47,12 +47,23 @@ impl embedded_hal::i2c::Error for Error {
     }
 }
 
+/// Error from a blocking or async I2C DMA transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum DmaI2cError {
+    /// I2C protocol error (NACK or arbitration loss).
+    I2c(Error),
+    /// eDMA channel transfer error.
+    Dma(crate::dma::DmaError),
+}
+
 // ----- Instance Abstraction -----
 
 mod sealed {
     pub trait I2cInstance {
         type Pac;
         fn ptr() -> *const crate::pac::i2c0::RegisterBlock;
+        fn dma_source() -> crate::dma::DmaSource;
         fn enable_clock(sim: &crate::pac::Sim);
         /// Reconstruct the PAC peripheral (unsound if aliased).
         unsafe fn steal_pac() -> Self::Pac;
@@ -66,6 +77,9 @@ impl sealed::I2cInstance for I2c0 {
     type Pac = pac::I2c0;
     fn ptr() -> *const pac::i2c0::RegisterBlock {
         pac::I2c0::PTR
+    }
+    fn dma_source() -> crate::dma::DmaSource {
+        crate::dma::DmaSource::I2C0
     }
     fn enable_clock(sim: &pac::Sim) {
         sim.scgc4().modify(|_, w| w.i2c0().enabled());
@@ -86,6 +100,9 @@ impl sealed::I2cInstance for I2c1 {
         // SAFETY: I2C1 and I2C0 have identical register layouts. The HAL
         // only accesses registers defined in the i2c0 RegisterBlock.
         pac::I2c1::PTR as *const pac::i2c0::RegisterBlock
+    }
+    fn dma_source() -> crate::dma::DmaSource {
+        crate::dma::DmaSource::I2C1
     }
     fn enable_clock(sim: &pac::Sim) {
         sim.scgc4().modify(|_, w| w.i2c1().enabled());
@@ -422,6 +439,199 @@ impl<I2C: sealed::I2cInstance> embedded_hal::i2c::I2c<SevenBitAddress> for I2c<I
 }
 
 impl<I2C: sealed::I2cInstance> I2c<I2C> {
+    /// Return the `I2C_D` data register address for DMA configuration.
+    pub fn data_dma_addr() -> u32 {
+        regs::<I2C>().d().as_ptr() as u32
+    }
+
+    /// Return the DMAMUX request source for this I2C instance (`I2C0` or `I2C1`).
+    pub fn dma_source() -> crate::dma::DmaSource {
+        I2C::dma_source()
+    }
+
+    /// Perform a blocking I2C master write using eDMA for the payload bytes.
+    ///
+    /// Sends `START + addr(W)`, uses eDMA for `bytes[1..]` (per K20 RM §44.4.9,
+    /// `IICIE=1` and `DMAEN=1`), verifies the final byte ACK, and sends `STOP`.
+    pub fn write_dma_blocking<const CH: u8>(
+        &mut self,
+        address: u8,
+        bytes: &[u8],
+        ch: &mut crate::dma::DmaChannel<CH>,
+    ) -> Result<(), DmaI2cError> {
+        let res = self.write_dma_blocking_inner(address, bytes, ch);
+        let i2c = regs::<I2C>();
+        i2c.c1().modify(|_, w| w.dmaen()._0().iicie()._0());
+        ch.disable_request();
+        ch.clear_done();
+        self.stop();
+        res
+    }
+
+    fn write_dma_blocking_inner<const CH: u8>(
+        &mut self,
+        address: u8,
+        bytes: &[u8],
+        ch: &mut crate::dma::DmaChannel<CH>,
+    ) -> Result<(), DmaI2cError> {
+        let i2c = regs::<I2C>();
+        self.start(address, false).map_err(DmaI2cError::I2c)?;
+        let Some((&first, rest)) = bytes.split_first() else {
+            return Ok(());
+        };
+        if rest.is_empty() {
+            self.write_bytes(&[first]).map_err(DmaI2cError::I2c)?;
+            return Ok(());
+        }
+
+        unsafe {
+            ch.configure_peripheral_write(
+                rest.as_ptr(),
+                Self::data_dma_addr(),
+                crate::dma::TransferSize::Bits8,
+                rest.len() as u16,
+            );
+        }
+        ch.set_source(I2C::dma_source());
+        ch.clear_done();
+        ch.clear_error();
+        ch.enable_request();
+
+        // RM §44.4.9: both IICIE=1 and DMAEN=1 are required for I2C DMA requests.
+        i2c.c1()
+            .write(|w| w.iicen()._1().mst()._1().tx()._1().iicie()._1().dmaen()._1());
+        i2c.d().write(|w| unsafe { w.data().bits(first) });
+
+        loop {
+            if ch.has_error() {
+                let err = ch.error_status().unwrap_or(crate::dma::DmaError::Cancelled);
+                ch.clear_error();
+                return Err(DmaI2cError::Dma(err));
+            }
+            if ch.is_complete() {
+                break;
+            }
+        }
+        i2c.c1()
+            .write(|w| w.iicen()._1().mst()._1().tx()._1().iicie()._0().dmaen()._0());
+        self.wait_transfer().map_err(DmaI2cError::I2c)?;
+        if i2c.s().read().rxak().is_1() {
+            return Err(DmaI2cError::I2c(Error::DataNack));
+        }
+        Ok(())
+    }
+
+    /// Perform a blocking I2C master read using eDMA (K20 RM §44.4.9).
+    ///
+    /// For buffers of 3+ bytes, eDMA reads the first `N - 2` bytes automatically,
+    /// then DMA is disabled and the CPU handles the penultimate NACK (`TXAK=1`)
+    /// and final `STOP` + read cleanly. Buffers of 0–2 bytes fall back to direct CPU I/O.
+    pub fn read_dma_blocking<const CH: u8>(
+        &mut self,
+        address: u8,
+        buf: &mut [u8],
+        ch: &mut crate::dma::DmaChannel<CH>,
+    ) -> Result<(), DmaI2cError> {
+        let res = self.read_dma_blocking_inner(address, None, buf, ch);
+        if res.is_err() {
+            let i2c = regs::<I2C>();
+            i2c.c1().modify(|_, w| w.dmaen()._0().iicie()._0());
+            ch.disable_request();
+            ch.clear_done();
+            self.stop();
+        }
+        res
+    }
+
+    /// Perform a blocking I2C write followed by repeated-START eDMA read
+    /// (ideal for reading multi-byte sensor bursts such as accelerometer XYZ registers).
+    pub fn write_read_dma_blocking<const CH: u8>(
+        &mut self,
+        address: u8,
+        write: &[u8],
+        read: &mut [u8],
+        ch: &mut crate::dma::DmaChannel<CH>,
+    ) -> Result<(), DmaI2cError> {
+        let res = self.read_dma_blocking_inner(address, Some(write), read, ch);
+        if res.is_err() {
+            let i2c = regs::<I2C>();
+            i2c.c1().modify(|_, w| w.dmaen()._0().iicie()._0());
+            ch.disable_request();
+            ch.clear_done();
+            self.stop();
+        }
+        res
+    }
+
+    fn read_dma_blocking_inner<const CH: u8>(
+        &mut self,
+        address: u8,
+        write: Option<&[u8]>,
+        buf: &mut [u8],
+        ch: &mut crate::dma::DmaChannel<CH>,
+    ) -> Result<(), DmaI2cError> {
+        let i2c = regs::<I2C>();
+
+        if let Some(wr) = write {
+            self.start(address, false).map_err(DmaI2cError::I2c)?;
+            self.write_bytes(wr).map_err(DmaI2cError::I2c)?;
+            self.repeated_start(address, true)
+                .map_err(DmaI2cError::I2c)?;
+        } else {
+            self.start(address, true).map_err(DmaI2cError::I2c)?;
+        }
+
+        let n = buf.len();
+        if n <= 2 {
+            let mut ops = [Operation::Read(buf)];
+            return self.read_group(&mut ops, true).map_err(DmaI2cError::I2c);
+        }
+
+        let dma_count = (n - 2) as u16;
+        unsafe {
+            ch.configure_peripheral_read(
+                Self::data_dma_addr(),
+                buf.as_mut_ptr(),
+                crate::dma::TransferSize::Bits8,
+                dma_count,
+            );
+        }
+        ch.set_source(I2C::dma_source());
+        ch.clear_done();
+        ch.clear_error();
+        ch.enable_request();
+
+        i2c.c1()
+            .write(|w| w.iicen()._1().mst()._1().iicie()._1().dmaen()._1());
+        let _ = i2c.d().read();
+
+        loop {
+            if ch.has_error() {
+                let err = ch.error_status().unwrap_or(crate::dma::DmaError::Cancelled);
+                ch.clear_error();
+                return Err(DmaI2cError::Dma(err));
+            }
+            if ch.is_complete() {
+                break;
+            }
+        }
+        ch.clear_done();
+        ch.disable_request();
+
+        i2c.c1()
+            .write(|w| w.iicen()._1().mst()._1().iicie()._0().dmaen()._0());
+
+        self.wait_transfer().map_err(DmaI2cError::I2c)?;
+        i2c.c1()
+            .write(|w| w.iicen()._1().mst()._1().txak()._1());
+        buf[n - 2] = i2c.d().read().data().bits();
+
+        self.wait_transfer().map_err(DmaI2cError::I2c)?;
+        self.stop();
+        buf[n - 1] = i2c.d().read().data().bits();
+        Ok(())
+    }
+
     /// Release the I2C peripheral, returning the PAC type.
     ///
     /// Disables the I2C module before releasing.
@@ -726,6 +936,120 @@ mod async_impl {
         }
     }
 
+    use crate::dma::DmaChannel;
+
+    impl<I2C: sealed::I2cInstance> I2c<I2C> {
+        /// Asynchronously perform an I2C write followed by repeated-START eDMA read.
+        ///
+        /// Requires both `I2Cx` and `DMA_CH{CH}` interrupts unmasked and wired to
+        /// their HAL handlers. Uses eDMA for the first `N - 2` bytes (`N >= 3`) and
+        /// `I2Cx` IRQ for the final 2 bytes (NACK + STOP per RM §44.4.9).
+        pub async fn write_read_dma_async<const CH: u8>(
+            &mut self,
+            address: u8,
+            write: &[u8],
+            read: &mut [u8],
+            ch: &mut DmaChannel<CH>,
+        ) -> Result<(), DmaI2cError> {
+            let res = self.read_dma_async_inner(address, Some(write), read, ch).await;
+            if res.is_err() {
+                let i2c = regs::<I2C>();
+                i2c.c1().modify(|_, w| w.dmaen()._0().iicie()._0());
+                ch.quiesce();
+                self.stop();
+            }
+            res
+        }
+
+        /// Asynchronously perform an I2C master read using eDMA (K20 RM §44.4.9).
+        pub async fn read_dma_async<const CH: u8>(
+            &mut self,
+            address: u8,
+            buf: &mut [u8],
+            ch: &mut DmaChannel<CH>,
+        ) -> Result<(), DmaI2cError> {
+            let res = self.read_dma_async_inner(address, None, buf, ch).await;
+            if res.is_err() {
+                let i2c = regs::<I2C>();
+                i2c.c1().modify(|_, w| w.dmaen()._0().iicie()._0());
+                ch.quiesce();
+                self.stop();
+            }
+            res
+        }
+
+        async fn read_dma_async_inner<const CH: u8>(
+            &mut self,
+            address: u8,
+            write: Option<&[u8]>,
+            buf: &mut [u8],
+            ch: &mut DmaChannel<CH>,
+        ) -> Result<(), DmaI2cError> {
+            let i2c = regs::<I2C>();
+
+            if let Some(wr) = write {
+                self.start_async(address, false)
+                    .await
+                    .map_err(DmaI2cError::I2c)?;
+                self.write_bytes_async(wr)
+                    .await
+                    .map_err(DmaI2cError::I2c)?;
+                self.repeated_start_async(address, true)
+                    .await
+                    .map_err(DmaI2cError::I2c)?;
+            } else {
+                self.start_async(address, true)
+                    .await
+                    .map_err(DmaI2cError::I2c)?;
+            }
+
+            let n = buf.len();
+            if n <= 2 {
+                let mut ops = [Operation::Read(buf)];
+                return self
+                    .read_group_async(&mut ops, true)
+                    .await
+                    .map_err(DmaI2cError::I2c);
+            }
+
+            ch.quiesce();
+            let dma_count = (n - 2) as u16;
+            unsafe {
+                ch.configure_peripheral_read(
+                    Self::data_dma_addr(),
+                    buf.as_mut_ptr(),
+                    crate::dma::TransferSize::Bits8,
+                    dma_count,
+                );
+            }
+            ch.set_source(I2C::dma_source());
+            ch.enable_request();
+
+            i2c.c1()
+                .write(|w| w.iicen()._1().mst()._1().iicie()._1().dmaen()._1());
+            let _ = i2c.d().read();
+
+            ch.wait_complete().await.map_err(DmaI2cError::Dma)?;
+            ch.disable_request();
+
+            i2c.c1()
+                .write(|w| w.iicen()._1().mst()._1().iicie()._0().dmaen()._0());
+
+            self.wait_transfer_async()
+                .await
+                .map_err(DmaI2cError::I2c)?;
+            i2c.c1()
+                .write(|w| w.iicen()._1().mst()._1().txak()._1());
+            buf[n - 2] = i2c.d().read().data().bits();
+
+            self.wait_transfer_async()
+                .await
+                .map_err(DmaI2cError::I2c)?;
+            self.stop();
+            buf[n - 1] = i2c.d().read().data().bits();
+            Ok(())
+        }
+    }
     // --- embedded_hal_async::i2c::I2c ---
 
     impl<I2C: sealed::I2cInstance> embedded_hal_async::i2c::I2c<SevenBitAddress> for I2c<I2C> {

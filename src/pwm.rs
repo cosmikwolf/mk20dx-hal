@@ -639,7 +639,142 @@ impl<FTM: sealed::FtmInstance> FtmTimer<FTM> {
             if at_max { w.cntmax()._1() } else { w.cntmax()._0() }
         });
     }
+
+    // --- Fault control (MODE[FAULTM/FAULTIE], FLTCTRL, FLTPOL, FMS) ---
+
+    /// Configure FTM hardware fault control (`FLTCTRL`, `FLTPOL`, `MODE[FAULTM/FAULTIE]`, RM §35.4.14).
+    ///
+    /// Enables `MODE[FTMEN]` automatically when `cfg.mode != FaultMode::Disabled`.
+    pub fn configure_fault(&mut self, cfg: FaultConfig) {
+        let ftm = ftm_regs::<FTM>();
+        let en = cfg.enable_mask & 0x0F;
+        let flt = cfg.filter_mask & 0x0F;
+        let pol = cfg.active_low_mask & 0x0F;
+        ftm.fltctrl().write(|w| unsafe {
+            w.fault0en()
+                .bit((en & 1) != 0)
+                .fault1en()
+                .bit((en & 2) != 0)
+                .fault2en()
+                .bit((en & 4) != 0)
+                .fault3en()
+                .bit((en & 8) != 0)
+                .ffltr0en()
+                .bit((flt & 1) != 0)
+                .ffltr1en()
+                .bit((flt & 2) != 0)
+                .ffltr2en()
+                .bit((flt & 4) != 0)
+                .ffltr3en()
+                .bit((flt & 8) != 0)
+                .ffval()
+                .bits(cfg.filter_value & 0x0F)
+        });
+        ftm.fltpol().write(|w| {
+            w.flt0pol()
+                .bit((pol & 1) != 0)
+                .flt1pol()
+                .bit((pol & 2) != 0)
+                .flt2pol()
+                .bit((pol & 4) != 0)
+                .flt3pol()
+                .bit((pol & 8) != 0)
+        });
+        ftm.mode().modify(|_, w| unsafe {
+            let w = w.faultm().bits(cfg.mode as u8).faultie().bit(cfg.interrupt);
+            if cfg.mode != FaultMode::Disabled {
+                w.ftmen().set_bit()
+            } else {
+                w
+            }
+        });
+    }
+
+    /// Read the currently configured fault control mode (`MODE[FAULTM]`).
+    pub fn fault_mode(&self) -> FaultMode {
+        match ftm_regs::<FTM>().mode().read().faultm().bits() {
+            1 => FaultMode::EvenManualClear,
+            2 => FaultMode::AllManualClear,
+            3 => FaultMode::AllAutoClear,
+            _ => FaultMode::Disabled,
+        }
+    }
+
+    /// Read the fault input filter value (`FLTCTRL[FFVAL]`, 0..=15).
+    pub fn fault_filter_value(&self) -> u8 {
+        ftm_regs::<FTM>().fltctrl().read().ffval().bits()
+    }
+
+    /// Returns `true` if any enabled fault condition is latched (`FMS[FAULTF]`).
+    pub fn fault_detected(&self) -> bool {
+        ftm_regs::<FTM>().fms().read().faultf().is_1()
+    }
+
+    /// Read the 4-bit mask of individual fault flags (`FMS[FAULTF3:FAULTF0]`).
+    pub fn fault_flags(&self) -> u8 {
+        (ftm_regs::<FTM>().fms().read().bits() & 0x0F) as u8
+    }
+
+    /// Returns `true` if any enabled fault input is currently asserted (`FMS[FAULTIN]`).
+    pub fn fault_input_active(&self) -> bool {
+        ftm_regs::<FTM>().fms().read().faultin().is_1()
+    }
+
+    /// Clear latched fault flags (`FMS[FAULTF]` and `FAULTF0..=3`, w0c after reading `FMS`).
+    pub fn clear_fault_flags(&mut self) {
+        let ftm = ftm_regs::<FTM>();
+        let fms = ftm.fms().read().bits();
+        // Keep WPEN (bit 6); write 0 to FAULTF (bit 7) and FAULTF0..3 (bits 3:0)
+        ftm.fms()
+            .write(|w| unsafe { w.bits(fms & (1 << 6)) });
+    }
 }
+
+/// FTM fault control operating mode (`FTMx_MODE[FAULTM]`, RM §35.3.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[repr(u8)]
+pub enum FaultMode {
+    /// Fault control disabled (`0b00`).
+    Disabled = 0,
+    /// Enabled for even channels (0, 2, 4, 6) with manual fault clearing (`0b01`).
+    EvenManualClear = 1,
+    /// Enabled for all channels with manual fault clearing (`0b10`).
+    AllManualClear = 2,
+    /// Enabled for all channels with automatic fault clearing (`0b11`).
+    AllAutoClear = 3,
+}
+
+/// FTM hardware fault control configuration (`FLTCTRL`, `FLTPOL`, `MODE[FAULTM/FAULTIE]`).
+#[derive(Clone, Copy, Debug)]
+pub struct FaultConfig {
+    pub mode: FaultMode,
+    /// 4-bit mask of enabled fault inputs (`FAULT0EN..=FAULT3EN`).
+    pub enable_mask: u8,
+    /// 4-bit mask of fault inputs with the input filter enabled (`FFLTR0EN..=FFLTR3EN`).
+    pub filter_mask: u8,
+    /// 4-bit fault filter length (`FLTCTRL[FFVAL]`, `0..=15`; `0` disables filter).
+    pub filter_value: u8,
+    /// 4-bit mask of fault input polarities (`0` = active-high, `1` = active-low).
+    pub active_low_mask: u8,
+    /// Enable fault interrupt (`MODE[FAULTIE]`).
+    pub interrupt: bool,
+}
+
+impl FaultConfig {
+    /// Create a disabled fault configuration.
+    pub fn disabled() -> Self {
+        Self {
+            mode: FaultMode::Disabled,
+            enable_mask: 0,
+            filter_mask: 0,
+            filter_value: 0,
+            active_low_mask: 0,
+            interrupt: false,
+        }
+    }
+}
+
 
 // =====================================================================
 // PWM Polarity
@@ -1388,6 +1523,30 @@ impl<FTM: sealed::FtmInstance, const PAIR: u8> FtmChannelPair<FTM, PAIR> {
                 PwmPolarity::LowTrue => w.elsa().set_bit(),
             }
         });
+    }
+
+    /// Enable or disable fault control for this channel pair (`COMBINE[FAULTENn]`).
+    pub fn set_fault_enabled(&mut self, enabled: bool) {
+        let ftm = ftm_regs::<FTM>();
+        ftm.combine().modify(|_, w| match PAIR {
+            0 => w.faulten0().bit(enabled),
+            1 => w.faulten1().bit(enabled),
+            2 => w.faulten2().bit(enabled),
+            3 => w.faulten3().bit(enabled),
+            _ => unreachable!(),
+        });
+    }
+
+    /// Returns `true` if fault control is enabled for this channel pair (`COMBINE[FAULTENn]`).
+    pub fn is_fault_enabled(&self) -> bool {
+        let r = ftm_regs::<FTM>().combine().read();
+        match PAIR {
+            0 => r.faulten0().bit_is_set(),
+            1 => r.faulten1().bit_is_set(),
+            2 => r.faulten2().bit_is_set(),
+            3 => r.faulten3().bit_is_set(),
+            _ => unreachable!(),
+        }
     }
 }
 

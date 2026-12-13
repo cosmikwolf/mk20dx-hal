@@ -122,7 +122,196 @@ impl<const PORT: char, const N: u8, MODE> Pin<PORT, N, MODE> {
         });
         Pin { _mode: PhantomData }
     }
+    /// Set output pad drive strength (`PCR[DSE]`, RM §11.4.1).
+    pub fn set_drive_strength(&mut self, strength: DriveStrength) {
+        self.port()
+            .pcr(N as usize)
+            .modify(|_, w| w.dse().bit(matches!(strength, DriveStrength::High)));
+    }
+
+    /// Read current output pad drive strength (`PCR[DSE]`).
+    pub fn drive_strength(&self) -> DriveStrength {
+        if self.port().pcr(N as usize).read().dse().bit_is_set() {
+            DriveStrength::High
+        } else {
+            DriveStrength::Low
+        }
+    }
+
+    /// Set output pad slew rate (`PCR[SRE]`, RM §11.4.1).
+    pub fn set_slew_rate(&mut self, rate: SlewRate) {
+        self.port()
+            .pcr(N as usize)
+            .modify(|_, w| w.sre().bit(matches!(rate, SlewRate::Slow)));
+    }
+
+    /// Read current output pad slew rate (`PCR[SRE]`).
+    pub fn slew_rate(&self) -> SlewRate {
+        if self.port().pcr(N as usize).read().sre().bit_is_set() {
+            SlewRate::Slow
+        } else {
+            SlewRate::Fast
+        }
+    }
+
+    /// Enable or disable the analog passive input filter (`PCR[PFE]`, RM §11.4.1).
+    pub fn set_passive_filter(&mut self, enabled: bool) {
+        self.port()
+            .pcr(N as usize)
+            .modify(|_, w| w.pfe().bit(enabled));
+    }
+
+    /// Returns `true` if the passive input filter (`PCR[PFE]`) is enabled.
+    pub fn passive_filter(&self) -> bool {
+        self.port().pcr(N as usize).read().pfe().bit_is_set()
+    }
+
+    /// Lock `PCR[15:0]` for this pin until the next system reset (`PCR[LK] = 1`).
+    pub fn lock_config(&mut self) {
+        self.port().pcr(N as usize).modify(|_, w| w.lk().set_bit());
+    }
+
+    /// Returns `true` if `PCR[15:0]` is locked (`PCR[LK]`).
+    pub fn is_config_locked(&self) -> bool {
+        self.port().pcr(N as usize).read().lk().bit_is_set()
+    }
 }
+
+/// Output pad drive strength (`PORTx_PCRn[DSE]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum DriveStrength {
+    /// Low drive strength (`DSE = 0`, reset default).
+    Low,
+    /// High drive strength (`DSE = 1`, on high-drive-capable pins).
+    High,
+}
+
+/// Output pad slew rate (`PORTx_PCRn[SRE]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum SlewRate {
+    /// Fast slew rate (`SRE = 0`, reset default).
+    Fast,
+    /// Slow slew rate (`SRE = 1`, reduces EMI).
+    Slow,
+}
+
+/// Clock source for the PORT digital glitch filter (`PORTx_DFCR[CS]`, RM §11.4.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum DigitalFilterClock {
+    /// Bus clock (`CS = 0`).
+    BusClock,
+    /// 1 kHz LPO clock (`CS = 1`).
+    Lpo1kHz,
+}
+
+/// PORT instances that implement the hardware digital glitch filter (`DFER`/`DFCR`/`DFWR`).
+///
+/// On `mk20d5` (MK20DX128), only `PORTD` implements the digital filter (RM §11.4).
+/// On `mk20d7` (MK20DX256), all five ports (`PORTA`–`PORTE`) implement it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum DigitalFilterPort {
+    #[cfg(feature = "mk20d7")]
+    A,
+    #[cfg(feature = "mk20d7")]
+    B,
+    #[cfg(feature = "mk20d7")]
+    C,
+    D,
+    #[cfg(feature = "mk20d7")]
+    E,
+}
+
+fn df_port_regs(port: DigitalFilterPort) -> &'static pac::portd::RegisterBlock {
+    let ptr = match port {
+        #[cfg(feature = "mk20d7")]
+        DigitalFilterPort::A => pac::Porta::PTR as *const pac::portd::RegisterBlock,
+        #[cfg(feature = "mk20d7")]
+        DigitalFilterPort::B => pac::Portb::PTR as *const pac::portd::RegisterBlock,
+        #[cfg(feature = "mk20d7")]
+        DigitalFilterPort::C => pac::Portc::PTR as *const pac::portd::RegisterBlock,
+        DigitalFilterPort::D => pac::Portd::PTR,
+        #[cfg(feature = "mk20d7")]
+        DigitalFilterPort::E => pac::Porte::PTR as *const pac::portd::RegisterBlock,
+    };
+    // SAFETY: Every variant corresponds to a valid PORT with DFER/DFCR/DFWR registers.
+    unsafe { &*ptr }
+}
+
+/// Configure the digital glitch filter clock source (`DFCR`) and width (`DFWR`, `0..=31` cycles)
+/// for a digital-filter-capable PORT.
+///
+/// Per RM §11.4.7, `DFER` should be zero (or pins disabled) while changing `DFCR`/`DFWR`
+/// to avoid glitching active filters; the port's clock gate must already be enabled (via `split()`).
+pub fn configure_digital_filter(port: DigitalFilterPort, clock: DigitalFilterClock, width: u8) {
+    let p = df_port_regs(port);
+    p.dfcr()
+        .write(|w| w.cs().bit(matches!(clock, DigitalFilterClock::Lpo1kHz)));
+    p.dfwr().write(|w| unsafe { w.filt().bits(width & 0x1F) });
+}
+
+/// Read the current `(clock, width)` configuration of a PORT's digital glitch filter.
+pub fn digital_filter_config(port: DigitalFilterPort) -> (DigitalFilterClock, u8) {
+    let p = df_port_regs(port);
+    let clk = if p.dfcr().read().cs().bit_is_set() {
+        DigitalFilterClock::Lpo1kHz
+    } else {
+        DigitalFilterClock::BusClock
+    };
+    let width = p.dfwr().read().filt().bits();
+    (clk, width)
+}
+
+/// Set the bitmask of pins with the digital glitch filter enabled (`PORTx_DFER`).
+pub fn set_digital_filter_mask(port: DigitalFilterPort, mask: u32) {
+    df_port_regs(port)
+        .dfer()
+        .write(|w| unsafe { w.dfe().bits(mask) });
+}
+
+/// Read the bitmask of pins with the digital glitch filter enabled (`PORTx_DFER`).
+pub fn digital_filter_mask(port: DigitalFilterPort) -> u32 {
+    df_port_regs(port).dfer().read().dfe().bits()
+}
+
+macro_rules! impl_pin_digital_filter {
+    ($port_char:literal, $df_variant:ident) => {
+        impl<const N: u8, MODE> Pin<$port_char, N, MODE> {
+            /// Enable or disable the PORT hardware digital glitch filter for this pin (`DFER[N]`).
+            pub fn set_digital_filter(&mut self, enabled: bool) {
+                let p = df_port_regs(DigitalFilterPort::$df_variant);
+                p.dfer().modify(|r, w| unsafe {
+                    let bits = r.dfe().bits();
+                    w.dfe().bits(if enabled { bits | (1 << N) } else { bits & !(1 << N) })
+                });
+            }
+
+            /// Returns `true` if the PORT digital glitch filter is enabled for this pin (`DFER[N]`).
+            pub fn digital_filter(&self) -> bool {
+                df_port_regs(DigitalFilterPort::$df_variant)
+                    .dfer()
+                    .read()
+                    .dfe()
+                    .bits()
+                    & (1 << N)
+                    != 0
+            }
+        }
+    };
+}
+
+impl_pin_digital_filter!('D', D);
+#[cfg(feature = "mk20d7")]
+impl_pin_digital_filter!('A', A);
+#[cfg(feature = "mk20d7")]
+impl_pin_digital_filter!('B', B);
+#[cfg(feature = "mk20d7")]
+impl_pin_digital_filter!('C', C);
+#[cfg(feature = "mk20d7")]
+impl_pin_digital_filter!('E', E);
 
 // ----- embedded-hal trait implementations -----
 

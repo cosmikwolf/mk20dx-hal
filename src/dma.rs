@@ -80,6 +80,19 @@ pub const fn dchpri_index(ch: u8) -> usize {
 
 // ----- Transfer Size -----
 
+/// Bandwidth control — optional eDMA engine stall cycles after each R/W (`TCD_CSR[BWC]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[repr(u8)]
+pub enum BandwidthControl {
+    /// No eDMA engine stalls (`0b00`, maximum throughput).
+    None = 0b00,
+    /// Stall eDMA engine for 4 cycles after each R/W (`0b10`).
+    Stall4 = 0b10,
+    /// Stall eDMA engine for 8 cycles after each R/W (`0b11`).
+    Stall8 = 0b11,
+}
+
 /// DMA transfer data size.
 ///
 /// Maps directly to the TCD ATTR SSIZE/DSIZE encoding.
@@ -443,6 +456,101 @@ impl<const CH: u8> DmaChannel<CH> {
         dmamux_regs().chcfg(CH as usize).write(|w| w);
     }
 
+    /// Route `source` to this channel with **PIT periodic triggering** enabled (`CHCFG[TRIG] = 1`).
+    ///
+    /// Only DMA channels `0..=3` support periodic triggering on K20, paired 1:1 with
+    /// `PIT0..=PIT3` (RM §20.3.1).
+    ///
+    /// Per K20 RM §20.4.1, DMAMUX resets its periodic trigger latch when the
+    /// peripheral negates its DMA request after each minor loop:
+    /// - With a self-clearing peripheral source (e.g., `UARTx_TX`, `SPIx_TX`), each
+    ///   minor loop is paced to one PIT period.
+    /// - With `DmaSource::ALWAYS_ON0..=9` (whose request never negates), the channel
+    ///   holds off until the first PIT trigger and then runs its major loop continuously.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `CH >= 4`.
+    pub fn set_source_periodic(&mut self, source: DmaSource) {
+        assert!(
+            CH < 4,
+            "DMAMUX PIT periodic triggering is only supported on DMA channels 0..=3"
+        );
+        let dmamux = dmamux_regs();
+        let ch = CH as usize;
+        if source.0 & 0x3F != 0 {
+            clear_source_elsewhere(source.0 & 0x3F, ch);
+        }
+        dmamux.chcfg(ch).write(|w| w);
+        dmamux.chcfg(ch).write(|w| {
+            unsafe { w.source().bits(source.0) }
+                .trig()
+                .set_bit()
+                .enbl()
+                .enabled()
+        });
+    }
+
+    /// Set TCD bandwidth control stall cycles (`CSR[BWC]`) after configuring the TCD.
+    pub fn set_bandwidth_control(&mut self, bwc: BandwidthControl) {
+        dma_regs()
+            .tcd(CH as usize)
+            .csr()
+            .modify(|_, w| unsafe { w.bwc().bits(bwc as u8) });
+    }
+
+    /// Set the TCD source address modulo (`ATTR[SMOD]`: `0` = disabled, `1..=31` = wrap at `2^N` bytes).
+    ///
+    /// Useful for circular TX ring buffers (e.g., I2S audio or FTM PWM tables)
+    /// aligned to `2^modulo` bytes.
+    pub fn set_source_modulo(&mut self, modulo: u8) {
+        dma_regs()
+            .tcd(CH as usize)
+            .attr()
+            .modify(|_, w| unsafe { w.smod().bits(modulo & 0x1F) });
+    }
+
+    /// Set the TCD destination address modulo (`ATTR[DMOD]`: `0` = disabled, `1..=31` = wrap at `2^N` bytes).
+    pub fn set_dest_modulo(&mut self, modulo: u8) {
+        dma_regs()
+            .tcd(CH as usize)
+            .attr()
+            .modify(|_, w| unsafe { w.dmod().bits(modulo & 0x1F) });
+    }
+
+    /// Configure a minor-loop address offset (`CR[EMLM] = 1`, `TCD_NBYTES_MLOFFYES`).
+    ///
+    /// - `nbytes`: 10-bit minor loop byte count (`1..=1023`).
+    /// - `offset`: signed 20-bit byte offset applied after each minor loop completes.
+    /// - `apply_source` / `apply_dest`: select whether `offset` adjusts `SADDR` (`SMLOE`)
+    ///   and/or `DADDR` (`DMLOE`).
+    ///
+    /// **Note:** Enabling `CR[EMLM]` affects the NBYTES interpretation across all
+    /// channels (channels with `SMLOE=0, DMLOE=0` use 30-bit `NBYTES`, which is
+    /// backward-compatible for any transfer with `minor_loop_bytes < 2^30`).
+    pub unsafe fn set_minor_loop_offset(
+        &mut self,
+        nbytes: u16,
+        offset: i32,
+        apply_source: bool,
+        apply_dest: bool,
+    ) {
+        let dma = dma_regs();
+        dma.cr().modify(|_, w| w.emlm().set_bit());
+        let tcd = dma.tcd(CH as usize);
+        let mloff_bits = (offset as u32) & 0x000F_FFFF;
+        tcd.nbytes_mloffyes().write(|w| unsafe {
+            w.smloe()
+                .bit(apply_source)
+                .dmloe()
+                .bit(apply_dest)
+                .mloff()
+                .bits(mloff_bits)
+                .nbytes()
+                .bits(nbytes & 0x03FF)
+        });
+    }
+
     // --- TCD Configuration ---
 
     /// Configure the TCD for a transfer.
@@ -767,6 +875,11 @@ impl<const CH: u8> DmaChannel<CH> {
 
     // --- TCD Readback ---
 
+    /// Read the current source address from the TCD.
+    pub fn current_source_addr(&self) -> u32 {
+        dma_regs().tcd(CH as usize).saddr().read().saddr().bits()
+    }
+
     /// Read the current destination address from the TCD.
     ///
     /// For circular DMA transfers (dest_modulo > 0), this returns the
@@ -774,6 +887,16 @@ impl<const CH: u8> DmaChannel<CH> {
     /// independently of the CPU.
     pub fn current_dest_addr(&self) -> u32 {
         dma_regs().tcd(CH as usize).daddr().read().daddr().bits()
+    }
+
+    /// Read the remaining major loop iterations (`CITER[14:0]`).
+    pub fn remaining_major_iterations(&self) -> u16 {
+        dma_regs()
+            .tcd(CH as usize)
+            .citer_elinkno()
+            .read()
+            .citer()
+            .bits()
     }
 
     // --- Convenience Methods ---
@@ -1370,6 +1493,47 @@ mod async_impl {
             self.disable_interrupt();
             self.clear_done();
             result
+        }
+    }
+
+    impl<'a, const CH: u8> DmaTransfer<'a, CH> {
+        /// Asynchronously await transfer completion via the `DMA_CH{N}` interrupt.
+        ///
+        /// Consumes the transfer handle without running its abort-on-drop impl,
+        /// returning the DMA channel for reuse on success.
+        pub async fn wait_async(self) -> Result<&'a mut DmaChannel<CH>, DmaError> {
+            let res = self.channel.wait_complete().await;
+            self.channel.disable_request();
+            match res {
+                Ok(()) => {
+                    let ch_ptr = self.channel as *const DmaChannel<CH> as *mut DmaChannel<CH>;
+                    core::mem::forget(self);
+                    Ok(unsafe { &mut *ch_ptr })
+                }
+                Err(e) => {
+                    self.channel.clear_error();
+                    core::mem::forget(self);
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    impl<const TX_CH: u8, const RX_CH: u8> DmaReadTransfer<'_, TX_CH, RX_CH> {
+        /// Asynchronously await dual-channel transfer completion via the RX channel's
+        /// `DMA_CH{RX_CH}` interrupt.
+        pub async fn wait_async(self) -> Result<(), DmaError> {
+            let res = self.rx_channel.wait_complete().await;
+            if res.is_err() {
+                return res;
+            }
+            if self.tx_channel.has_error() {
+                return Err(self
+                    .tx_channel
+                    .error_status()
+                    .unwrap_or(DmaError::Cancelled));
+            }
+            Ok(())
         }
     }
 }

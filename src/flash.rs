@@ -13,8 +13,9 @@
 //!
 //! # Protection
 //!
-//! Sector 0 (0x000-0x7FF) contains the vector table and flash
-//! configuration field (0x400-0x40F). Erasing the config field without
+//! The first 2 KB (0x000-0x7FF) contains the vector table and flash
+//! configuration field (0x400-0x40F) — sector 0 on MK20D7 (2 KB sectors)
+//! and sectors 0-1 on MK20D5 (1 KB sectors). Erasing the config field without
 //! restoring FSEC=0xFE **bricks the chip**. The driver refuses to
 //! erase or write any address below [`SAFETY_FLOOR`].
 
@@ -32,11 +33,15 @@ pub(crate) const FTFL_BASE: u32 = 0x4002_0000;
 /// FSTAT register address.
 pub(crate) const FTFL_FSTAT_ADDR: *mut u8 = FTFL_BASE as *mut u8;
 
-/// Sector size: 2 KB (smallest erase unit).
+/// Sector size (smallest erase unit): 1 KB on MK20D5 (50 MHz), 2 KB on MK20D7 (72 MHz).
+#[cfg(feature = "mk20d5")]
+pub const SECTOR_SIZE: u32 = 1024;
+#[cfg(feature = "mk20d7")]
 pub const SECTOR_SIZE: u32 = 2048;
 
 /// First writable flash address. Everything below is off-limits.
-/// Sector 0 (0x000-0x7FF) contains vector table + flash config field.
+/// Protects the vector table (0x000-0x3FF) and flash configuration field (0x400-0x40F):
+/// sector 0 on MK20D7 (2 KB sectors), sectors 0-1 on MK20D5 (1 KB sectors).
 pub const SAFETY_FLOOR: u32 = 0x800;
 
 /// Flash capacity in bytes.
@@ -66,10 +71,10 @@ pub(crate) const FCCOB0_OFFSET: u32 = 0x07; // Command code
 pub(crate) const FCCOB1_OFFSET: u32 = 0x06; // Address[23:16]
 pub(crate) const FCCOB2_OFFSET: u32 = 0x05; // Address[15:8]
 pub(crate) const FCCOB3_OFFSET: u32 = 0x04; // Address[7:0]
-pub(crate) const FCCOB4_OFFSET: u32 = 0x0B; // Data byte 0
-pub(crate) const FCCOB5_OFFSET: u32 = 0x0A; // Data byte 1
-pub(crate) const FCCOB6_OFFSET: u32 = 0x09; // Data byte 2
-pub(crate) const FCCOB7_OFFSET: u32 = 0x08; // Data byte 3
+pub(crate) const FCCOB4_OFFSET: u32 = 0x0B; // Data byte 3 (bits 31:24, addr+3 on little-endian Cortex-M)
+pub(crate) const FCCOB5_OFFSET: u32 = 0x0A; // Data byte 2 (bits 23:16, addr+2)
+pub(crate) const FCCOB6_OFFSET: u32 = 0x09; // Data byte 1 (bits 15:8, addr+1)
+pub(crate) const FCCOB7_OFFSET: u32 = 0x08; // Data byte 0 (bits 7:0, addr+0)
 
 // FPROT register base offset from FTFL_BASE.
 // [0x10] FPROT3 (lowest flash)  [0x11] FPROT2  [0x12] FPROT1  [0x13] FPROT0 (highest flash)
@@ -160,7 +165,7 @@ pub(crate) unsafe fn launch_command(ftfl_fstat: *mut u8) -> u8 {
 }
 
 impl Flash {
-    /// Erase a single 2 KB sector containing `address`.
+    /// Erase a single flash sector containing `address` (1 KB on MK20D5, 2 KB on MK20D7).
     ///
     /// The address does not need to be sector-aligned — it will be
     /// rounded down to the sector boundary. Returns an error if the
@@ -236,11 +241,12 @@ impl Flash {
             );
             ptr::write_volatile((FTFL_BASE + FCCOB3_OFFSET) as *mut u8, address as u8);
 
-            // Data bytes: FCCOB4=byte0, FCCOB5=byte1, FCCOB6=byte2, FCCOB7=byte3
-            ptr::write_volatile((FTFL_BASE + FCCOB4_OFFSET) as *mut u8, data[0]);
-            ptr::write_volatile((FTFL_BASE + FCCOB5_OFFSET) as *mut u8, data[1]);
-            ptr::write_volatile((FTFL_BASE + FCCOB6_OFFSET) as *mut u8, data[2]);
-            ptr::write_volatile((FTFL_BASE + FCCOB7_OFFSET) as *mut u8, data[3]);
+            // On little-endian Cortex-M, flash addr+0..+3 map to FCCOB7..FCCOB4
+            // (offsets 0x08..0x0B in ascending byte order).
+            ptr::write_volatile((FTFL_BASE + FCCOB7_OFFSET) as *mut u8, data[0]);
+            ptr::write_volatile((FTFL_BASE + FCCOB6_OFFSET) as *mut u8, data[1]);
+            ptr::write_volatile((FTFL_BASE + FCCOB5_OFFSET) as *mut u8, data[2]);
+            ptr::write_volatile((FTFL_BASE + FCCOB4_OFFSET) as *mut u8, data[3]);
 
             let fstat = launch_command(FTFL_FSTAT_ADDR);
             Self::check_errors(fstat)

@@ -341,6 +341,23 @@ impl Pdb {
         err
     }
 
+    // ----- DMA (slot 48) -----
+
+    /// Return the DMAMUX request source for PDB0 (`DmaSource::PDB`, slot 48).
+    pub fn dma_source() -> crate::dma::DmaSource {
+        crate::dma::DmaSource::PDB
+    }
+
+    /// Enable PDB DMA requests on `IDLY` counter match (`SC[DMAEN = 1, PDBIE = 1]`, RM §34.3.1).
+    pub fn enable_dma(&mut self) {
+        regs().sc().modify(|_, w| w.dmaen()._1().pdbie()._1());
+    }
+
+    /// Disable PDB DMA requests (`SC[DMAEN = 0, PDBIE = 0]`).
+    pub fn disable_dma(&mut self) {
+        regs().sc().modify(|_, w| w.dmaen()._0().pdbie()._0());
+    }
+
     /// Release the PDB peripheral.
     ///
     /// # Safety

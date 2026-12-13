@@ -873,6 +873,19 @@ impl<const CH: u8> DmaChannel<CH> {
         dma_regs().ceei().write(|w| unsafe { w.ceei().bits(CH) });
     }
 
+    /// Stop hardware requests, wait for any in-flight minor loop to finish,
+    /// and clear interrupt, done, and error flags.
+    #[allow(dead_code)]
+    pub(crate) fn quiesce(&mut self) {
+        self.disable_request();
+        while self.is_active() {}
+        self.disable_interrupt();
+        self.disable_error_interrupt();
+        self.clear_interrupt();
+        self.clear_done();
+        self.clear_error();
+    }
+
     // --- TCD Readback ---
 
     /// Read the current source address from the TCD.

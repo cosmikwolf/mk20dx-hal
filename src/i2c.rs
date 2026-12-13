@@ -950,8 +950,6 @@ impl<SCL: I2c0SclPin, SDA: I2c0SdaPin> I2cSlaveExt<SCL, SDA> for pac::I2c0 {
         config: SlaveConfig,
         sim: &pac::Sim,
     ) -> I2cSlave<I2c0> {
-        _scl.configure();
-        _sda.configure();
         <I2c0 as sealed::I2cInstance>::enable_clock(sim);
         I2cSlave::<I2c0>::init(config)
     }
@@ -968,8 +966,6 @@ impl<SCL: I2c1SclPin, SDA: I2c1SdaPin> I2cSlaveExt<SCL, SDA> for pac::I2c1 {
         config: SlaveConfig,
         sim: &pac::Sim,
     ) -> I2cSlave<I2c1> {
-        _scl.configure();
-        _sda.configure();
         <I2c1 as sealed::I2cInstance>::enable_clock(sim);
         I2cSlave::<I2c1>::init(config)
     }

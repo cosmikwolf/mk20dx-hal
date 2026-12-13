@@ -771,22 +771,27 @@ impl<UART: sealed::UartInstance> Rx<UART> {
 
 // ----- Non-blocking helpers -----
 
+fn rx_error_from_status(s1: &pac::uart0::s1::R) -> Option<Error> {
+    if s1.or().is_overrun() {
+        Some(Error::Overrun)
+    } else if s1.fe().is_error() {
+        Some(Error::Framing)
+    } else if s1.nf().is_noise() {
+        Some(Error::Noise)
+    } else if s1.pf().is_error() {
+        Some(Error::Parity)
+    } else {
+        None
+    }
+}
+
 fn nb_read<UART: sealed::UartInstance>() -> nb::Result<u8, Error> {
     let uart = regs::<UART>();
     let s1 = uart.s1().read();
 
     // Check error flags (reading S1 then D clears them)
-    if s1.or().is_overrun() || s1.fe().is_error() || s1.nf().is_noise() || s1.pf().is_error() {
+    if let Some(err) = rx_error_from_status(&s1) {
         let _ = uart.d().read();
-        let err = if s1.or().is_overrun() {
-            Error::Overrun
-        } else if s1.fe().is_error() {
-            Error::Framing
-        } else if s1.nf().is_noise() {
-            Error::Noise
-        } else {
-            Error::Parity
-        };
         return Err(nb::Error::Other(err));
     }
 

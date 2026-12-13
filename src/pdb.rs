@@ -38,6 +38,12 @@ const NUM_CHANNELS: u8 = 1;
 #[cfg(feature = "mk20d7")]
 const NUM_CHANNELS: u8 = 2;
 
+/// Number of PDB Pulse-Out channels available on this variant (one per CMP).
+#[cfg(feature = "mk20d5")]
+const NUM_PULSE_OUTS: u8 = 2;
+#[cfg(feature = "mk20d7")]
+const NUM_PULSE_OUTS: u8 = 3;
+
 /// Access the PDB0 register block.
 fn regs() -> &'static pac::pdb0::RegisterBlock {
     // SAFETY: PTR is a valid pointer to the PDB0 register block.
@@ -341,6 +347,70 @@ impl Pdb {
         err
     }
 
+    // ----- Pulse-Out (CMP windowing) -----
+
+    /// Set the Pulse-Out `DLY1` (pulse high) and `DLY2` (pulse low) thresholds for
+    /// Pulse-Out channel `index` (`0..=1` on `mk20d5` for CMP0/CMP1, `0..=2` on `mk20d7`).
+    ///
+    /// Pulse-Out `index` goes high when `CNT == dly1` and returns low when `CNT == dly2`.
+    /// Call [`load_ok`](Pdb::load_ok) after updating delays (while PDB is enabled).
+    pub fn set_pulse_out_delays(&mut self, index: u8, dly1: u16, dly2: u16) {
+        assert!(index < NUM_PULSE_OUTS, "PDB Pulse-Out index out of range");
+        regs()
+            .podly(index as usize)
+            .write(|w| unsafe { w.dly1().bits(dly1).dly2().bits(dly2) });
+    }
+
+    /// Enable Pulse-Out channel `index` (`POEN[index] = 1`).
+    pub fn enable_pulse_out(&mut self, index: u8) {
+        assert!(index < NUM_PULSE_OUTS, "PDB Pulse-Out index out of range");
+        regs().poen().modify(|r, w| {
+            let mask = r.poen().bits() | (1u8 << index);
+            unsafe { w.poen().bits(mask) }
+        });
+    }
+
+    /// Disable Pulse-Out channel `index` (`POEN[index] = 0`).
+    pub fn disable_pulse_out(&mut self, index: u8) {
+        assert!(index < NUM_PULSE_OUTS, "PDB Pulse-Out index out of range");
+        regs().poen().modify(|r, w| {
+            let mask = r.poen().bits() & !(1u8 << index);
+            unsafe { w.poen().bits(mask) }
+        });
+    }
+
+    // ----- Delay Interrupt (IDLY / PDBIE / PDBIF) -----
+
+    /// Set the PDB delay interrupt threshold (`IDLY`).
+    ///
+    /// When the counter reaches `delay_ticks`, `SC[PDBIF]` is set (and the `PDB0`
+    /// interrupt fires if enabled). Buffered — call [`load_ok`](Pdb::load_ok) while enabled.
+    pub fn set_interrupt_delay(&mut self, delay_ticks: u16) {
+        regs()
+            .idly()
+            .write(|w| unsafe { w.idly().bits(delay_ticks) });
+    }
+
+    /// Enable the PDB delay interrupt (`SC[PDBIE] = 1`).
+    pub fn enable_interrupt(&mut self) {
+        regs().sc().modify(|_, w| w.pdbie()._1());
+    }
+
+    /// Disable the PDB delay interrupt (`SC[PDBIE] = 0`).
+    pub fn disable_interrupt(&mut self) {
+        regs().sc().modify(|_, w| w.pdbie()._0());
+    }
+
+    /// Returns `true` if the PDB delay interrupt flag is set (`SC[PDBIF]`).
+    pub fn interrupt_flag(&self) -> bool {
+        regs().sc().read().pdbif().bit_is_set()
+    }
+
+    /// Clear the PDB delay interrupt flag (`SC[PDBIF] = 0`, write-0-to-clear).
+    pub fn clear_interrupt_flag(&mut self) {
+        regs().sc().modify(|_, w| w.pdbif().clear_bit());
+    }
+
     /// Release the PDB peripheral.
     ///
     /// # Safety
@@ -369,3 +439,52 @@ impl PdbExt for pac::Pdb0 {
         Pdb { _private: () }
     }
 }
+
+#[cfg(feature = "async")]
+mod async_pdb {
+    use super::*;
+    use core::future::poll_fn;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::task::Poll;
+    use embassy_sync::waitqueue::AtomicWaker;
+
+    static PDB_WAKER: AtomicWaker = AtomicWaker::new();
+    static PDB_FIRED: AtomicBool = AtomicBool::new(false);
+
+    /// Interrupt handler helper for `pac::Interrupt::PDB0`.
+    ///
+    /// Clears `SC[PDBIF]` (w0c), disables `SC[PDBIE]`, and wakes any awaiting task.
+    pub fn on_pdb0_interrupt() {
+        let pdb = regs();
+        if pdb.sc().read().pdbif().bit_is_set() {
+            pdb.sc().modify(|_, w| w.pdbif().clear_bit().pdbie()._0());
+            PDB_FIRED.store(true, Ordering::Release);
+            PDB_WAKER.wake();
+        }
+    }
+
+    impl Pdb {
+        /// Asynchronously wait for the PDB delay interrupt (`IDLY` match).
+        ///
+        /// Clears `PDBIF`, enables `PDBIE`, and awaits the `PDB0` interrupt.
+        /// Caller must have configured/enabled/triggered PDB and unmasked
+        /// `pac::Interrupt::PDB0` wired to [`on_pdb0_interrupt`].
+        pub async fn wait_delay(&mut self) {
+            PDB_FIRED.store(false, Ordering::Release);
+            self.clear_interrupt_flag();
+            self.enable_interrupt();
+            poll_fn(|cx| {
+                PDB_WAKER.register(cx.waker());
+                if PDB_FIRED.swap(false, Ordering::AcqRel) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+    }
+}
+
+#[cfg(feature = "async")]
+pub use async_pdb::on_pdb0_interrupt;
